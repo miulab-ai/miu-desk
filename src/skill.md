@@ -69,7 +69,8 @@ await t.handOff("why")                // give this step to the owner; then takeB
 Mac and tab: `setValue(target, "text")` replaces a field's content.
 
 Mac only: `menu("File > Export…")` presses a menu-bar item and `menu("File")` lists one;
-`action(target, "ShowMenu")` runs an action an element lists in `[brackets]`; `windows()`.
+`action(target, "ShowMenu")` runs an action an element lists in `[brackets]` (`"ScrollToVisible"`
+is accepted where an app offers it and is not listed); `windows()`.
 
 Tab only: `goto(url)`, `back()`, `reload()`; `eval("document.title")` runs JavaScript in the page
 and prints its result; `text()` prints the page's visible text; `snapshot({ page: true })` reads the

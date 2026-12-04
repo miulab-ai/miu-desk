@@ -91,7 +91,10 @@ export function parseSelector(sel) {
 }
 
 const label = (n) => [n.title, n.desc, n.value].filter(Boolean);
-const nodeLine = (n) => `@${n.id} ${n.role.toLowerCase()}${n.title ? ` "${n.title}"` : ""}${n.desc ? ` (${n.desc})` : ""}${n.value ? ` ="${n.value}"` : ""}${n.disabled ? " disabled" : ""}${n.focused ? " focused" : ""}${n.actions?.length ? ` [${n.actions.join(",")}]` : ""}`;
+const nodeLine = (n) => `@${n.id} ${n.role.toLowerCase()}${n.title ? ` "${n.title}"` : ""}${n.desc ? ` (${n.desc})` : ""}${n.value ? ` ="${n.value}"` : ""}${n.disabled ? " disabled" : ""}${n.focused ? " focused" : ""}${shown(n).length ? ` [${shown(n).join(",")}]` : ""}`;
+// Web content in Safari offers ScrollToVisible on every one of its thousands of elements; listing it
+// on each line adds a quarter to the printout and tells nothing apart. action() still accepts it.
+const shown = (n) => (n.actions || []).filter((a) => a !== "ScrollToVisible");
 
 export function findNodes(nodes, sel) {
   if (sel.kind === "id") throw new UseError("id= selectors exist on the phone only; on the Mac use text= or role=", "bad_target");
