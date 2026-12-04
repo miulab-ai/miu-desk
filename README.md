@@ -55,7 +55,7 @@ test/              tests against a pretend helper and a pretend broker
 | Device | Backend | State |
 |---|---|---|
 | Mac apps | **Miu Desk**, in this repository: macOS accessibility + synthetic input, public APIs only | new; tests run against a stand-in, plus manual runs on TextEdit. Not yet tried: drag, background input, Electron apps |
-| Android phone | [Miu Bridge](https://github.com/js8544/miu-bridge), a separate project | adapter written against its SDK |
+| Android phone | [Miu Bridge](https://github.com/miulab-ai/miu-bridge), a separate project | adapter written against its SDK |
 | Browser tabs | none yet | use your browser tool; an adapter is planned |
 
 ## Install
