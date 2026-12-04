@@ -2,4 +2,4 @@
 # Resolves symlinks so the command works when linked into a bin directory.
 SELF="$0"
 while [ -L "$SELF" ]; do L="$(readlink "$SELF")"; case "$L" in /*) SELF="$L";; *) SELF="$(dirname "$SELF")/$L";; esac; done
-exec "${MIU_USE_NODE:-node}" "$(cd "$(dirname "$SELF")/.." && pwd)/src/cli.mjs" "$@"
+exec "${MIU_DESK_NODE:-node}" "$(cd "$(dirname "$SELF")/.." && pwd)/src/cli.mjs" "$@"

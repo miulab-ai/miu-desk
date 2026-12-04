@@ -1,6 +1,6 @@
 # /etc/systemd/system/miu-handoff.service
 [Unit]
-Description=miu-use hand-off relay
+Description=Miu Desk hand-off relay
 After=network-online.target
 Wants=network-online.target
 

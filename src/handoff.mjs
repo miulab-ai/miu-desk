@@ -9,7 +9,7 @@
 // reach each other (WebRTC: on the same network, or through most home routers); the relay then
 // only introduces them. A window of the Mac then goes as video (H.264 from the Mac's hardware
 // encoder, played by the browser's <video>), and input on a data channel beside it. When the two
-// cannot reach each other, or for a browser tab, the window goes as pictures (the whole of it,
+// cannot reach each other, the window goes as pictures (the whole of it,
 // then the parts that change), through the relay if need be, which is slower. Direct connections
 // need the optional package node-datachannel.
 //
@@ -27,28 +27,28 @@ import fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOME, RUN, DESK_SOCK, HOLDER, EGO, chord, readJson, rpc } from "./base.mjs";
+import { HOME, RUN, DESK_SOCK, HOLDER, readJson, rpc } from "./base.mjs";
 
 const MINUTES = 15;
 const file = join(RUN, `handoff-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Where hand-offs meet, and `handoff.done`: a shell command run when the owner presses "done" (it gets MIU_USE_HOLDER, the task that handed off, so that whatever waits for the owner can be told).
+/** Where hand-offs meet, and `handoff.done`: a shell command run when the owner presses "done" (it gets MIU_DESK_HOLDER, the task that handed off, so that whatever waits for the owner can be told).
  * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to, `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links. */
 function relay() {
   const conf = readJson(join(HOME, "config.json"), {})?.handoff || {};
-  const base = (process.env.MIU_USE_RELAY || conf.relay || "").replace(/\/+$/, "");
+  const base = (process.env.MIU_DESK_RELAY || conf.relay || "").replace(/\/+$/, "");
   const stun = Array.isArray(conf.stun) ? conf.stun : ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"];
-  return base ? { base, stun, onDone: process.env.MIU_USE_HANDOFF_DONE || (typeof conf.done === "string" ? conf.done : ""), link: (process.env.MIU_USE_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
+  return base ? { base, stun, onDone: process.env.MIU_DESK_HANDOFF_DONE || (typeof conf.done === "string" ? conf.done : ""), link: (process.env.MIU_DESK_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
 }
 
-/** Starts the host for one Mac window ({ window }) or one browser tab ({ kind: "tab", space, label }). Returns { url, minutes }, or null when no relay is configured. */
-export async function startHandoff({ kind = "mac", window, space, label, app, reason = "" }) {
+/** Starts the host for one window of this Mac. Returns { url, minutes }, or null when no relay is configured. */
+export async function startHandoff({ window, app, reason = "" }) {
   const r = relay();
   if (!r) return null;
   await stopHandoff();
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, kind, window, space, label, app, reason, started: Date.now(), done: false };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, window, app, reason, started: Date.now(), done: false };
   fs.mkdirSync(RUN, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
@@ -66,7 +66,7 @@ export async function stopHandoff() {
     for (let i = 0; i < 20; i++) { try { process.kill(state.pid, 0); } catch { break; } await sleep(100); }
   }
   const done = readJson(file, state).done === true;
-  for (const ext of [".json", ".jpg", ".png", ".log"]) { try { fs.rmSync(file.replace(/\.json$/, ext), { force: true }); } catch {} }
+  for (const ext of [".json", ".jpg", ".log"]) { try { fs.rmSync(file.replace(/\.json$/, ext), { force: true }); } catch {} }
   return { done };
 }
 
@@ -95,7 +95,7 @@ async function host(path) {
   };
 
   // One connection out to the relay, kept open: pictures go up it, the owner's input comes down.
-  let ws = null, watching = false, over = false, lastHash = "";
+  let ws = null, watching = false, over = false;
   let pc = null, dc = null;                              // the direct connection, when there is one
   let seq = 0, acked = 0, needFull = true, lastSend = 0; // pictures sent, pictures the browser has shown
   let wake = () => {};
@@ -114,7 +114,7 @@ async function host(path) {
     over = true;
     if (done) {
       fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
-      if (state.onDone) { try { spawn("/bin/sh", ["-c", state.onDone], { detached: true, stdio: "ignore", env: { ...process.env, MIU_USE_HOLDER: state.holder } }).unref(); } catch (err) { log(`done command: ${err.message}`); } }
+      if (state.onDone) { try { spawn("/bin/sh", ["-c", state.onDone], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder } }).unref(); } catch (err) { log(`done command: ${err.message}`); } }
     }
     try { toBrowser(frame({ closed: message })); if (up()) { ws.send(frame({ closed: message })); ws.send("end"); } await sleep(500); } catch {}
     log(`over: ${message}`);
@@ -123,38 +123,10 @@ async function host(path) {
   process.on("SIGTERM", () => finish("助理已经接回这个窗口，可以关掉这个页面。"));
   setTimeout(() => finish("这个链接过期了。需要的话请让助理重新发一个。"), MINUTES * 60_000);
 
-  // ---- what is shown and operated: a window of this Mac, or a tab of the browser ----
-  const shot = path.replace(/\.json$/, state.kind === "tab" ? ".png" : ".jpg");
+  // ---- what is shown and operated: one window of this Mac ----
+  const shot = path.replace(/\.json$/, ".jpg");
   const desk = (req) => rpc(DESK_SOCK, { ...req, window: state.window, owner: true }, 30_000);
-  // One run of the browser's own script command; the script gets A and `page`.
-  const tab = (body, args = {}) => new Promise((resolve) => {
-    const child = spawn(EGO, ["nodejs"], { stdio: ["pipe", "pipe", "pipe"] });
-    let text = "";
-    const timer = setTimeout(() => child.kill(), 30_000);
-    child.stdout.on("data", (d) => (text += d));
-    child.stderr.on("data", (d) => (text += d));
-    child.on("error", () => { clearTimeout(timer); resolve({ ok: false, error: "browser command not found" }); });
-    child.on("close", () => {
-      clearTimeout(timer);
-      const line = text.split("\n").find((l) => l.startsWith("\u0001r\u0001"));
-      try { resolve(JSON.parse(line.slice(3))); } catch { resolve({ ok: false, error: text.trim().slice(-200) || "no result" }); }
-    });
-    child.stdin.end(`await 0;
-const A = ${JSON.stringify({ space: state.space, label: state.label, shot, ...args })};
-let R;
-try { const task = await taskSpace(A.space); const page = task.page(A.label); R = { ok: true, ...(await (async () => { ${body} })()) }; }
-catch (e) { R = { ok: false, error: String(e?.message || e) }; }
-console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
-  });
-  const target = state.kind === "tab" ? {
-    type: "image/png",
-    look: async () => { const r = await tab(`const i = await page.info(); await page.screenshot({ path: A.shot }); return { frameW: i.w, frameH: i.h, title: i.title };`); return r; },
-    click: (e) => tab(`await page.mouse.click(A.x, A.y, A.opts);`, { x: e.x, y: e.y, opts: { ...(e.right ? { button: "right" } : {}), ...(e.count > 1 ? { clickCount: 2 } : {}) } }),
-    drag: (e) => tab(`await page.mouse.move(A.x, A.y); await page.mouse.down(); for (let i = 1; i <= 12; i++) await page.mouse.move(A.x + (A.x2 - A.x) * i / 12, A.y + (A.y2 - A.y) * i / 12); await page.mouse.up();`, e),
-    scroll: (e) => tab(`await page.mouse.move(A.x, A.y); await page.mouse.wheel(A.dx * A.unit, A.dy * A.unit);`, { ...e, unit: e.pixels ? 1 : 60 }),
-    type: (e) => tab(`await page.keyboard.type(A.text);`, { text: e.text }),
-    key: (e) => tab(`await page.keyboard.press(A.chord);`, { chord: chord(e.combo) }),
-  } : {
+  const target = {
     type: "image/jpeg",
     // The screen's own pixels (clicks stay in points), and after the first picture only what changed.
     look: (full) => desk({ cmd: "state", text: false, shot, native: true, delta: state.id, full }),
@@ -168,7 +140,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
 
   // The owner's input, in the order it was made.
   const queue = [];
-  let busy = false, held = null;
+  let busy = false;
   const pump = async () => {
     if (busy) return;
     busy = true;
@@ -181,13 +153,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
       else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)), pixels: e.pixels === true });
       else if (e.t === "mouse") {
         const m = { phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) };
-        if (target.mouse) out = await target.mouse(m);
-        // Where the pointer cannot be held down (a browser tab), the three steps become one click or one drag.
-        else if (m.phase === "down") held = m;
-        else if (m.phase === "up" && held) {
-          const from = held; held = null;
-          out = Math.hypot(m.x - from.x, m.y - from.y) > 6 ? await target.drag({ x: from.x, y: from.y, x2: m.x, y2: m.y }) : await target.click({ x: m.x, y: m.y, right: from.right, count: from.count });
-        }
+        out = await target.mouse(m);
       }
       else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
       else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
@@ -250,7 +216,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
         mine.onLocalDescription((sdp, type) => { if (up()) ws.send(frame({ rtc: { desc: { sdp, type } } })); });
         mine.onLocalCandidate((candidate, mid) => { if (up()) ws.send(frame({ rtc: { cand: { candidate, sdpMid: mid } } })); });
         mine.onStateChange((s) => { if (pc === mine && (s === "failed" || s === "closed" || s === "disconnected")) { stopCast(); needFull = true; acked = seq; wake(); } });
-        if (state.kind !== "tab" && e.video !== false) {
+        if (e.video !== false) {
           const ssrc = 1 + crypto.randomBytes(3).readUIntBE(0, 3);
           const video = new ndc.Video("video", "SendOnly");
           video.addH264Codec(96);
@@ -326,7 +292,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     const res = await target.look(full);
     if (!res?.ok) {
       log(`could not look: ${res?.error || "no answer"}`);
-      if (++misses >= 3) return finish(state.kind === "tab" ? "这个网页已经关掉了。" : "这个窗口已经关掉了。");
+      if (++misses >= 3) return finish("这个窗口已经关掉了。");
       await sleep(700);
       continue;
     }
@@ -334,11 +300,6 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     let changed = !res.same, picture = null;
     if (changed) {
       try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
-      if (!res.patch) {   // a whole picture every time (a browser tab): send it only when it differs
-        const hash = crypto.createHash("sha1").update(picture).digest("hex");
-        changed = full || hash !== lastHash;
-        lastHash = hash;
-      }
     }
     if (changed) {
       toBrowser(frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));

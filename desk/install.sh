@@ -5,7 +5,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-MIU_HOME="${MIU_USE_HOME:-$HOME/.miu-use}"
+MIU_HOME="${MIU_DESK_HOME:-$HOME/.miu-desk}"
 APP="$HOME/Applications/MiuDesk.app"
 BIN="$APP/Contents/MacOS/MiuDesk"
 LABEL=org.miu.desk

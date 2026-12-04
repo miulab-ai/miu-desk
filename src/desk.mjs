@@ -1,0 +1,400 @@
+// Miu Desk for agents: scripts that operate the apps of this Mac.
+//
+//   miu-desk nodejs <<'EOF'
+//   const win = await app("Notes");
+//   await win.click('role=button[name="New Note"]');
+//   await win.keyboard.type("hello");
+//   console.log(await win.snapshot());
+//   EOF
+//
+// The shape follows a browser automation script on purpose (a window is operated like a page:
+// snapshot, click, fill, press, waitForSelector, mouse, keyboard), so what an agent knows from
+// there carries over. Nothing is printed unless the script prints it.
+//
+// Underneath is the Miu Desk helper (desk/MiuDesk.swift), reached over a Unix socket: it reads
+// windows through the accessibility interface, posts input, and takes pictures.
+//
+// A broker is optional. When MIU_DESK_BROKER names a Unix socket (the miumiu daemon's), the
+// screen is leased through it so only one task acts on it at a time.
+import fs from "node:fs";
+import { join } from "node:path";
+
+import { HOME, RUN, DESK_SOCK, HOLDER, OUT, chord, readJson, rpc } from "./base.mjs";
+import { startHandoff, stopHandoff } from "./handoff.mjs";
+export { HOME };
+const BROKER = process.env.MIU_DESK_BROKER || "";
+
+/** What went wrong, in words that say what to do next; `code` is stable for branching. */
+export class DeskError extends Error {
+  constructor(message, code = "DESK_FAILED") { super(message); this.name = "DeskError"; this.code = code; }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// What every script of one holder shares: the last tree it was shown per window (for { changes: true }).
+const stateFile = join(RUN, `desk-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
+const memory = readJson(stateFile, { seen: {} });
+const saveMemory = () => { try { fs.mkdirSync(RUN, { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(memory)); } catch {} };
+
+export const emit = (text) => { process.stdout.write(String(text) + "\n"); };
+// `miu-desk ... | head` closes the pipe early; the script must still run to its end.
+process.stdout.on("error", () => {});
+
+let leased = false;
+async function lease() {
+  if (!BROKER || leased) return;
+  const res = await rpc(BROKER, { op: "lease", device: "screen", holder: HOLDER });
+  if (res && !res.ok) throw new DeskError(res.error, "DESK_BUSY");
+  leased = true;
+}
+
+// ---- selectors ------------------------------------------------------------------------
+// @12 or 12 (a ref from the latest snapshot), text=Save (contains), text="Save" (exact),
+// role=button[name="Save"], each optionally followed by " >> nth=N"; [x, y] is a point.
+const ROLES = {
+  text: ["statictext"], input: ["textfield", "textarea", "searchfield", "combobox", "securetextfield", "textbox", "searchbox"], field: ["textfield", "textarea", "searchfield", "combobox", "textbox", "searchbox"],
+  link: ["link", "anchor"],
+  tab: ["tab", "radiobutton"], toggle: ["checkbox", "switch", "toggle"], menu: ["menuitem", "menubutton", "popupbutton"], row: ["row", "cell"],
+};
+
+export function parseSelector(sel) {
+  let s = String(sel).trim(), nth = null;
+  const m = s.match(/\s*>>\s*nth=(\d+)\s*$/);
+  if (m) { nth = Number(m[1]); s = s.slice(0, m.index); }
+  if (/^(@|ref=)?\d+$/.test(s)) return { kind: "ref", ref: Number(s.replace(/^(@|ref=)/, "")) };
+  if (s.startsWith("loc=role:")) s = "role=" + s.slice(9).replace(/\[name\*?=/, "[name=").replace(/'([^']*)'\]$/, '"$1"]');
+  const unquote = (v) => (/^".*"$/.test(v) ? { value: v.slice(1, -1), exact: true } : { value: v, exact: false });
+  if (s.startsWith("text=")) return { kind: "text", ...unquote(s.slice(5)), nth };
+  const r = s.match(/^role=([\w-]+)(?:\[name=(.+)\])?$/);
+  if (r) return { kind: "role", role: r[1].toLowerCase(), ...(r[2] ? unquote(r[2]) : { value: "" }), nth };
+  throw new DeskError(`cannot read the selector "${sel}". Use @12 (a ref from the snapshot), text=Save, text="Save" (exact), role=button[name="Save"], optionally followed by " >> nth=N". For a point use win.mouse.click(x, y).`, "DESK_BAD_SELECTOR");
+}
+
+const label = (n) => [n.title, n.desc, n.value].filter(Boolean);
+const nodeLine = (n) => `@${n.id} ${n.role.toLowerCase()}${n.title ? ` "${n.title}"` : ""}${n.desc ? ` (${n.desc})` : ""}${n.value ? ` ="${n.value}"` : ""}${n.disabled ? " disabled" : ""}${n.focused ? " focused" : ""}${shown(n).length ? ` [${shown(n).join(",")}]` : ""}`;
+// Web content in Safari offers ScrollToVisible on every one of its thousands of elements; listing it
+// on each line adds a quarter to the printout and tells nothing apart. action() still accepts it.
+const shown = (n) => (n.actions || []).filter((a) => a !== "ScrollToVisible");
+
+export function findNodes(nodes, sel) {
+  const want = (sel.value || "").toLowerCase();
+  const roles = sel.kind === "role" ? ROLES[sel.role] || [sel.role] : null;
+  const has = (n, exact) => !want || label(n).some((t) => (exact ? t.toLowerCase() === want : t.toLowerCase().includes(want)));
+  let hits = nodes.filter((n) => (!roles || roles.includes(n.role.toLowerCase())) && has(n, sel.exact));
+  if (!sel.exact && want) {
+    // A whole-label match beats a partial one, and something that can be pressed beats plain text.
+    const whole = hits.filter((n) => has(n, true));
+    if (whole.length) hits = whole;
+  }
+  if (sel.kind === "text" && hits.length > 1) {
+    const pressable = hits.filter((n) => n.press && !n.disabled);
+    if (pressable.length) hits = pressable;
+  }
+  return hits;
+}
+
+// ---- the helper -----------------------------------------------------------------------
+const CODES = { not_found: "DESK_NOT_FOUND", no_window: "DESK_NO_WINDOW", timeout: "DESK_TIMEOUT", refused: "DESK_REFUSED", off_limits: "DESK_OFF_LIMITS", password: "DESK_PASSWORD_FIELD" };
+async function desk(req, timeoutMs) {
+  const res = await rpc(DESK_SOCK, req, timeoutMs);
+  if (res === null) throw new DeskError(`Miu Desk is not running on this Mac (nothing listens at ${DESK_SOCK}). Install it with desk/install.sh; \`miu-desk status\` says more.`, "DESK_NOT_RUNNING");
+  if (!res.ok) throw new DeskError(res.error, CODES[res.code] || "DESK_FAILED");
+  return res;
+}
+
+const config = () => readJson(join(HOME, "config.json"), {})?.desk || {};
+
+let shotN = 0;
+function shotPath() {
+  fs.mkdirSync(OUT, { recursive: true });
+  return join(OUT, `window-${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}-${++shotN}.jpg`);
+}
+
+const point = (v) => Array.isArray(v) ? { x: v[0], y: v[1] } : v && typeof v === "object" && "x" in v ? { x: v.x, y: v.y } : null;
+
+/** One window of an app. Operated like a page of a browser. */
+class Window {
+  #nodes = null;
+  #at = null;            // where the pointer was last put, in the window's points
+  #background = config().input === "background";
+  constructor(info, win) {
+    this.app = info.name;
+    this.bundle = info.bundle;
+    this.windowId = win.id;
+    const self = this;
+    // The pointer, for what the element list does not show: x and y are pixels of screenshot().
+    this.mouse = {
+      async click(x, y, { button = "left", clickCount = 1 } = {}) { self.#at = { x, y }; return self.#act("mouse.click", `(${x}, ${y})`, { cmd: "click", x, y, ...(button === "right" ? { button } : {}), ...(clickCount > 1 ? { count: clickCount } : {}) }); },
+      async dblclick(x, y) { return this.click(x, y, { clickCount: 2 }); },
+      async move(x, y) { self.#at = { x, y }; return self.#act("mouse.move", `(${x}, ${y})`, { cmd: "mouse", phase: "move", x, y }); },
+      async down({ button = "left" } = {}) { const p = self.#where(); return self.#act("mouse.down", `(${p.x}, ${p.y})`, { cmd: "mouse", phase: "down", ...p, ...(button === "right" ? { button } : {}) }); },
+      async up({ button = "left" } = {}) { const p = self.#where(); return self.#act("mouse.up", `(${p.x}, ${p.y})`, { cmd: "mouse", phase: "up", ...p, ...(button === "right" ? { button } : {}) }); },
+      /** Pixels: positive deltaY shows what is further down. At the pointer, or the middle of the window. */
+      async wheel(deltaX, deltaY) { const p = self.#at; return self.#act("mouse.wheel", `(${deltaX}, ${deltaY})`, { cmd: "scroll", dx: Math.round(deltaX), dy: Math.round(deltaY), pixels: true, ...(p || {}) }); },
+    };
+    // The keyboard, at whatever has the focus in this window.
+    this.keyboard = {
+      async type(text) { return self.#act("keyboard.type", JSON.stringify(String(text)), { cmd: "type", text: String(text) }); },
+      async insertText(text) { return this.type(text); },
+      /** "Enter", "Escape", "ArrowDown", "Meta+S", "Meta+Shift+G"; the Mac's own names ("cmd+s", "return") work too. */
+      async press(key, { count = 1 } = {}) { return self.#act("keyboard.press", key + (count > 1 ? ` ×${count}` : ""), { cmd: "key", combo: chord(key), ...(count > 1 ? { count } : {}) }); },
+    };
+  }
+  get seenKey() { return `mac:${this.windowId}`; }
+  toString() { return `window ${this.windowId} of ${this.app}`; }
+  #where() { if (!this.#at) throw new DeskError("the pointer has not been placed in this script: call win.mouse.move(x, y) first", "DESK_BAD_REQUEST"); return this.#at; }
+
+  // A window can close under you (a dialog you answered, a panel that opened a document).
+  // Then the app's front window takes its place, and the receipt says so.
+  async #rebind() {
+    const info = await desk({ cmd: "open", app: this.bundle || this.app, launch: false });
+    if (info.windows.some((w) => w.id === this.windowId)) return null;
+    if (!info.windows.length) throw new DeskError(`${this.app} has no window on screen any more. Open one (win.menu("File > New")) or call app() again.`, "DESK_NO_WINDOW");
+    const was = this.windowId;
+    this.windowId = info.windows[0].id;
+    this.#nodes = null;
+    return `window ${was} has closed; this is now window ${this.windowId} "${info.windows[0].title}" of ${this.app}`;
+  }
+
+  async #state(extra = {}) {
+    const moved = await this.#rebind();
+    const res = await desk({ cmd: "state", window: this.windowId, text: true, nodes: true, ...extra });
+    if (res.treeError) throw new DeskError(res.treeError, "DESK_NO_TREE");
+    this.#nodes = res.nodes || [];
+    this.#title = res.title;
+    this.#size = { width: res.frameW, height: res.frameH };
+    return { ...res, moved };
+  }
+  #title = ""; #size = { width: 0, height: 0 };
+
+  /** { app, bundle, windowId, title, width, height, elements }: width and height are also the size of screenshot(). */
+  async info() { await this.#state({ settle: false }); return { app: this.app, bundle: this.bundle, windowId: this.windowId, title: this.#title, ...this.#size, elements: this.#nodes.length }; }
+  async title() { return (await this.info()).title; }
+
+  /**
+   * The window as text: a head line, then one line per element, each led by its @ref.
+   * { changes: true } gives only what differs from the snapshot before it (of this window, by this task).
+   * { screenshot: true } also saves a picture and names its file in the last line. A window that
+   * exposes no elements gets that picture without being asked.
+   */
+  async snapshot({ changes = false, screenshot = false, settle = true } = {}) {
+    let res = await this.#state({ settle, ...(screenshot ? { shot: shotPath() } : {}) });
+    if (!this.#nodes.length && !res.shot) res = { ...res, ...(await desk({ cmd: "state", window: this.windowId, text: false, shot: shotPath() })) };
+    const lines = Object.fromEntries(this.#nodes.map((n) => [n.id, " ".repeat(Math.min(n.depth, 12)) + nodeLine(n)]));
+    const before = memory.seen[this.seenKey];
+    memory.seen[this.seenKey] = lines;
+    saveMemory();
+    const head = `${this.app} · window ${this.windowId}${this.#title ? ` "${this.#title}"` : ""} · ${this.#size.width}×${this.#size.height}`;
+    const all = () => this.#nodes.map((n) => lines[n.id]).join("\n") || "[this window exposes no elements: go by the screenshot below, win.mouse and win.keyboard]";
+    let body;
+    if (!changes || !before) body = all();
+    else {
+      const added = this.#nodes.filter((n) => !(n.id in before)).map((n) => `+ ${lines[n.id].trim()}`);
+      const changed = this.#nodes.filter((n) => n.id in before && before[n.id].trim() !== lines[n.id].trim()).map((n) => `~ ${lines[n.id].trim()}`);
+      const removed = Object.keys(before).filter((id) => !(id in lines)).map((id) => `- ${before[id].trim()}`);
+      const n = added.length + changed.length + removed.length;
+      body = n ? `[${n} change${n > 1 ? "s" : ""} since the snapshot before: + new, ~ changed, - gone]\n${[...added, ...changed, ...removed].join("\n")}` : "[no change since the snapshot before]";
+    }
+    return `${res.moved ? `[${res.moved}]\n` : ""}${head}\n${body}${res.shot ? `\n[screenshot: ${res.shot} (${this.#size.width}×${this.#size.height}; win.mouse takes its pixels)]` : ""}`;
+  }
+
+  /** A picture of the window, saved as a JPEG; returns the file's path. Its pixels are what win.mouse takes. { path } must be absolute. */
+  async screenshot({ path } = {}) {
+    if (path !== undefined && !String(path).startsWith("/")) throw new DeskError("screenshot({ path }) takes an absolute path", "DESK_BAD_REQUEST");
+    await this.#rebind();
+    const res = await desk({ cmd: "state", window: this.windowId, text: false, shot: path || shotPath() });
+    if (res.shotError) throw new DeskError(res.shotError, "DESK_NO_SCREENSHOT");
+    this.#size = { width: res.frameW, height: res.frameH };
+    return res.shot;
+  }
+
+  async #node(target) {
+    const sel = parseSelector(target);
+    if (!this.#nodes) await this.#state();
+    if (sel.kind === "ref") {
+      const n = this.#nodes.find((x) => x.id === sel.ref);
+      if (!n) throw new DeskError(`@${sel.ref} is not in the latest snapshot of this window (the element may have gone). Take a snapshot and pick again.`, "DESK_NOT_FOUND");
+      return n;
+    }
+    let hits = findNodes(this.#nodes, sel);
+    if (!hits.length) { await this.#state(); hits = findNodes(this.#nodes, sel); }
+    if (!hits.length) throw new DeskError(`nothing in ${this.app} matches ${target}. A snapshot shows what is there; when the window shows it but the list does not, use screenshot() and win.mouse.`, "DESK_NOT_FOUND");
+    if (sel.nth !== null && sel.nth !== undefined) {
+      if (!hits[sel.nth]) throw new DeskError(`${target}: there are only ${hits.length} matches`, "DESK_NOT_FOUND");
+      return hits[sel.nth];
+    }
+    if (hits.length > 1) throw new DeskError(`${target} matches ${hits.length} elements; use one of these refs, or add " >> nth=N":\n${hits.slice(0, 8).map(nodeLine).join("\n")}`, "DESK_AMBIGUOUS");
+    return hits[0];
+  }
+  #centre(n) {
+    if (n.w === undefined) throw new DeskError(`${nodeLine(n)} has no place on screen (it may be scrolled out of view)`, "DESK_NOT_ACTIONABLE");
+    return { x: Math.round(n.x + n.w / 2), y: Math.round(n.y + n.h / 2) };
+  }
+
+  // Every action returns a receipt: what was dispatched and how. It does not say what the app did with it.
+  async #act(action, target, req) {
+    await lease();
+    const moved = await this.#rebind();
+    const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
+    return { action, target, ...(res.how ? { how: res.how } : {}), ...(moved ? { notice: moved } : {}) };
+  }
+
+  /** Click an element. { button: "right" } for the context menu, { clickCount: 2 } for a double click. */
+  async click(target, { button = "left", clickCount = 1 } = {}) {
+    const p = point(target);
+    if (p) return this.mouse.click(p.x, p.y, { button, clickCount });
+    const n = await this.#node(target);
+    return this.#act("click", nodeLine(n), { cmd: "click", index: n.id, ...(button === "right" ? { button } : {}), ...(clickCount > 1 ? { count: clickCount } : {}) });
+  }
+  async dblclick(target) { return this.click(target, { clickCount: 2 }); }
+  /** Put the pointer over an element. */
+  async hover(target) { const n = await this.#node(target); const c = this.#centre(n); this.#at = c; return this.#act("hover", nodeLine(n), { cmd: "mouse", phase: "move", ...c }); }
+  /** Give an element the keyboard focus (by clicking it). */
+  async focus(target) { const n = await this.#node(target); const r = await this.#act("focus", nodeLine(n), { cmd: "click", index: n.id }); return r; }
+  /** Replace the whole value of an editable element, without the keyboard. */
+  async fill(target, value) {
+    const n = await this.#node(target);
+    return this.#act("fill", `${nodeLine(n)} with ${JSON.stringify(String(value))}`, { cmd: "set", index: n.id, value: String(value) });
+  }
+  /** Type into an element as at the keyboard: it is focused first, and what it holds stays. */
+  async type(target, text) {
+    const n = await this.#node(target);
+    return this.#act("type", `${JSON.stringify(String(text))} into ${nodeLine(n)}`, { cmd: "type", text: String(text), index: n.id });
+  }
+  /** Focus an element, then press a key: press("@12", "Enter"). */
+  async press(target, key) { await this.focus(target); return this.keyboard.press(key); }
+  /** Press the mouse on one element or point, move to another, release. */
+  async dragAndDrop(from, to) {
+    const a = point(from) || this.#centre(await this.#node(from)), b = point(to) || this.#centre(await this.#node(to));
+    return this.#act("dragAndDrop", `(${a.x}, ${a.y}) to (${b.x}, ${b.y})`, { cmd: "drag", x: a.x, y: a.y, x2: b.x, y2: b.y });
+  }
+  /** Scroll an element into view where the app offers that. */
+  async scrollIntoView(target) { const n = await this.#node(target); return this.#act("scrollIntoView", nodeLine(n), { cmd: "action", index: n.id, name: "ScrollToVisible" }); }
+
+  /** The lines of the elements that match, without acting. */
+  async find(target) {
+    await this.#state();
+    const sel = parseSelector(target);
+    return (sel.kind === "ref" ? this.#nodes.filter((n) => n.id === sel.ref) : findNodes(this.#nodes, sel)).map(nodeLine);
+  }
+  /** Wait until an element is there ({ state: "visible" }, the default) or gone ({ state: "hidden" }). */
+  async waitForSelector(target, { state = "visible", timeout = 8000 } = {}) {
+    const until = Date.now() + timeout;
+    for (;;) {
+      const there = (await this.find(target)).length > 0;
+      if (there === (state !== "hidden")) return true;
+      if (Date.now() > until) throw new DeskError(`waited ${timeout} ms and ${target} ${state === "hidden" ? "is still there" : "did not appear"}. A snapshot shows what the window holds instead.`, "DESK_WAIT_TIMEOUT");
+      await sleep(300);
+    }
+  }
+  async waitForTimeout(ms) { await sleep(ms); }
+
+  /** menu("File > Export…") presses a menu-bar item and returns a receipt; menu() and menu("File") return what is listed there. */
+  async menu(path = "") {
+    const steps = String(path).split(">").map((s) => s.trim()).filter(Boolean);
+    if (!steps.length) return (await desk({ cmd: "menu", app: this.bundle || this.app, path: [], list: true })).text || "";
+    await lease();
+    const res = await desk({ cmd: "menu", app: this.bundle || this.app, path: steps });
+    if (res.text !== undefined) return res.text;
+    return { action: "menu", target: steps.join(" > "), how: res.how || "pressed" };
+  }
+  /** An action an element lists in [brackets] in the snapshot: action("@12", "ShowMenu"). */
+  async action(target, name) { const n = await this.#node(target); return this.#act("action", `${name} on ${nodeLine(n)}`, { cmd: "action", index: n.id, name }); }
+  /** The app's windows on screen: [{ id, title, … }]. app(name, { window }) takes one. */
+  async windows() { return (await desk({ cmd: "open", app: this.bundle || this.app, launch: false })).windows; }
+
+  /**
+   * Give this window to the owner for a step only they can do (a login, a code, a payment). It is
+   * brought to the front of the Mac's screen. Returns { url, minutes }: a link that shows the
+   * window in the owner's browser, wherever they are, and passes their input to it; url is null
+   * when no relay is configured.
+   */
+  async handOff(reason = "") {
+    await this.#rebind();
+    await desk({ cmd: "activate", window: this.windowId });
+    const link = await startHandoff({ window: this.windowId, app: this.app, reason });
+    return { handedOff: `${this.app}, window ${this.windowId}`, url: link?.url ?? null, minutes: link?.minutes ?? null };
+  }
+  /** End the hand-off. Returns { ownerPressedDone }. */
+  async takeBack() { const h = await stopHandoff(); this.#nodes = null; return { ownerPressedDone: h?.done === true, hadLink: !!h }; }
+}
+
+// ---- what a script sees ---------------------------------------------------------------
+/** A Mac app by name, bundle id or path: started if needed. Returns one of its windows: the front one, or { window: id or "part of a title" }. */
+export async function app(name, { window, launch = true } = {}) {
+  const info = await desk({ cmd: "open", app: name, launch, background: config().input === "background" }, 30_000);
+  if (!info.windows.length) throw new DeskError(`${info.name} is running but shows no window, and opening it again did not bring one up. It may be a menu-bar app, or its window may be on another desktop. apps() lists what is on screen.`, "DESK_NO_WINDOW");
+  const win = window === undefined ? info.windows[0]
+    : info.windows.find((w) => w.id === window || (typeof window === "string" && w.title.toLowerCase().includes(window.toLowerCase())));
+  if (!win) throw new DeskError(`${info.name} has no window matching ${JSON.stringify(window)}. It has: ${info.windows.map((w) => `${w.id} "${w.title}"`).join(", ")}`, "DESK_NOT_FOUND");
+  return new Window(info, win);
+}
+/** Running apps and their windows, as text. */
+export async function apps() { return (await desk({ cmd: "apps" })).text; }
+/** Whether the helper runs and has its grants. */
+export async function status() {
+  const d = await rpc(DESK_SOCK, { cmd: "status" });
+  return d?.ok ? `Miu Desk running · display ${d.display} · accessibility ${d.accessibility ? "granted" : "NOT granted"} · screen recording ${d.screenRecording ? "granted" : "NOT granted"}` : `Miu Desk is not running (${DESK_SOCK})`;
+}
+/** Let other tasks use the screen, end a hand-off in progress, forget what this task has seen. */
+export async function finish() {
+  if (BROKER) await rpc(BROKER, { op: "release", device: "screen", holder: HOLDER });
+  await stopHandoff();
+  leased = false;
+  try { fs.rmSync(stateFile, { force: true }); } catch {}
+  return "finished: the screen is released";
+}
+
+// help() prints by itself. help("win.click") prints one entry.
+const HELP = {
+  "app": 'await app(name, { window?, launch? }) -> Window. name: "Notes", a bundle id or a path. window: an id from windows(), or part of a title. launch: false does not start an app that is not running.',
+  "apps": "await apps() -> text: running apps and their windows.",
+  "status": "await status() -> text: whether the helper runs and has its grants.",
+  "finish": "await finish(): release the screen for other tasks and end a hand-off.",
+  "win.info": "await win.info() -> { app, bundle, windowId, title, width, height, elements }",
+  "win.snapshot": 'await win.snapshot({ changes?, screenshot? }) -> text. One line per element: `@12 button "Save" [ShowMenu]`: ref, role, "title", (description), ="value", disabled, focused, [actions]. changes: true gives only + new, ~ changed, - gone since the snapshot before. screenshot: true also saves a picture.',
+  "win.screenshot": "await win.screenshot({ path? }) -> the JPEG's path. One image pixel is one unit of win.mouse and of width and height in info().",
+  "win.click": 'await win.click(selector, { button?: "left" | "right", clickCount?: 1 | 2 | 3 }) -> receipt. An element that can be pressed through accessibility is pressed without the pointer; otherwise the pointer clicks its centre.',
+  "win.dblclick": "await win.dblclick(selector)",
+  "win.hover": "await win.hover(selector): the pointer is put over the element.",
+  "win.focus": "await win.focus(selector): the element is clicked so that it has the keyboard focus.",
+  "win.fill": "await win.fill(selector, value): the element's whole value is replaced through accessibility, without key presses. An element that cannot be set says so; then click it and use win.keyboard.",
+  "win.type": "await win.type(selector, text): the element is focused and the text typed at the keyboard; what it held stays.",
+  "win.press": 'await win.press(selector, key): focus, then the key. Keys as in win.keyboard.press.',
+  "win.dragAndDrop": "await win.dragAndDrop(from, to): each a selector or a point [x, y].",
+  "win.scrollIntoView": "await win.scrollIntoView(selector): where the app offers it.",
+  "win.find": "await win.find(selector) -> the matching snapshot lines, without acting.",
+  "win.waitForSelector": 'await win.waitForSelector(selector, { state?: "visible" | "hidden", timeout?: 8000 })',
+  "win.waitForTimeout": "await win.waitForTimeout(ms)",
+  "win.mouse": 'win.mouse.click(x, y, { button?, clickCount? }), dblclick(x, y), move(x, y), down({ button? }), up({ button? }), wheel(deltaX, deltaY). x and y are pixels of win.screenshot(). down and up act where move last put the pointer. wheel is in pixels: positive deltaY shows what is further down.',
+  "win.keyboard": 'win.keyboard.type(text), press(key, { count? }). Keys: "Enter", "Escape", "Tab", "Backspace", "Delete", "ArrowDown", "PageDown", "Home", "F5", a character, and chords "Meta+S", "Meta+Shift+G", "Control+A", "Alt+ArrowLeft". The Mac\'s own names work too: "cmd+s", "return". Keys go to whatever has the focus in the window.',
+  "win.menu": 'await win.menu("File > Export…") presses a menu-bar item. await win.menu() and win.menu("File") return what is listed there.',
+  "win.action": 'await win.action(selector, "ShowMenu"): an action the element lists in [brackets] in the snapshot.',
+  "win.windows": "await win.windows() -> the app's windows on screen: [{ id, title, … }].",
+  "win.handOff": "await win.handOff(reason) -> { handedOff, url, minutes }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (one browser, `minutes` long), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
+  "win.takeBack": "await win.takeBack() -> { ownerPressedDone }: ends the link.",
+  "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
+};
+export function help(topic) {
+  if (topic && HELP[topic]) return emit(`${topic}\n  ${HELP[topic]}`);
+  const hits = topic ? Object.keys(HELP).filter((k) => k.includes(String(topic))) : Object.keys(HELP);
+  emit((hits.length ? hits : Object.keys(HELP)).map((k) => `${k}\n  ${HELP[k]}`).join("\n"));
+}
+
+/** Runs one script. It sees app, apps, status, finish, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
+export async function runScript(code, { timeoutMs = 120_000 } = {}) {
+  const AsyncFunction = (async () => {}).constructor;
+  const show = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
+  const log = (...a) => emit(a.map(show).join(" "));
+  let timer;
+  try {
+    await Promise.race([
+      new AsyncFunction("app", "apps", "status", "finish", "help", "sleep", "console", code)(app, apps, status, finish, help, sleep, { log, error: log, warn: log, info: log }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new DeskError(`the script ran longer than ${timeoutMs / 1000} s and was stopped; what it had done stays done. Split it into shorter scripts, or pass --timeout.`, "DESK_SCRIPT_TIMEOUT")), timeoutMs); }),
+    ]);
+    return 0;
+  } catch (e) {
+    emit(e instanceof DeskError ? `${e.code}: ${e.message}` : `error: ${e?.stack || e}`);
+    return 1;
+  } finally { clearTimeout(timer); }
+}

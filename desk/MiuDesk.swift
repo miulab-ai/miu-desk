@@ -1,6 +1,6 @@
 // MiuDesk: the one process on this Mac that holds the Screen Recording and Accessibility
 // grants. Anything running as this user (the harness, a Worker, a person over SSH) sees and
-// operates the desktop through it with `miu-use`, without grants of its own.
+// operates the desktop through it with `miu-desk`, without grants of its own.
 //
 // The unit of work is a window, not the screen:
 //   apps                      which apps are running and which windows they have
