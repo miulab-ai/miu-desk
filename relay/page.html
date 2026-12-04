@@ -126,11 +126,14 @@
   });
   img.addEventListener("contextmenu", (e) => e.preventDefault());
   img.addEventListener("dblclick", (e) => { const p = at(e); send({ t: "click", x: p[0], y: p[1], count: 2 }); });
+  // A turn of the wheel is dozens of events; they are added up and sent a few times a second,
+  // so the window is not still working through them after the hand has stopped.
+  let wheel = null;
   stage.addEventListener("wheel", (e) => {
     if (e.ctrlKey) return;
     e.preventDefault();
-    const p = at(e);
-    send({ t: "scroll", x: p[0], y: p[1], dy: Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 40)), dx: Math.sign(e.deltaX) * Math.round(Math.abs(e.deltaX) / 40) });
+    if (!wheel) { wheel = { p: at(e), dx: 0, dy: 0 }; setTimeout(() => { const w = wheel; wheel = null; const lines = (v) => Math.sign(v) * Math.min(30, Math.ceil(Math.abs(v) / 40)); if (lines(w.dx) || lines(w.dy)) send({ t: "scroll", x: w.p[0], y: w.p[1], dx: lines(w.dx), dy: lines(w.dy) }); }, 60); }
+    wheel.dx += e.deltaX; wheel.dy += e.deltaY;
   }, { passive: false });
 
   const text = $("text");

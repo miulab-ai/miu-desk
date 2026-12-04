@@ -67,6 +67,7 @@ cat > "$PLIST" <<PL
   <key>ProgramArguments</key><array><string>$BIN</string><string>$MIU_HOME/run/desk.sock</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <key>ProcessType</key><string>Interactive</string>
   <key>LimitLoadToSessionType</key><string>Aqua</string>
   <key>StandardOutPath</key><string>$MIU_HOME/logs/desk.log</string>
   <key>StandardErrorPath</key><string>$MIU_HOME/logs/desk.log</string>

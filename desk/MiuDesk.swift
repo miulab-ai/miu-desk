@@ -329,10 +329,14 @@ let source = CGEventSource(stateID: .hidSystemState)
 // a pid = straight to that process, which may be in the background.
 var eventPid: pid_t?
 
+/// The gap an app needs between synthetic events. The owner's own input comes one event at a
+/// time already spaced by their hands, so it gets a fraction of it.
+func pause(_ ms: UInt32) { usleep((ownerInput ? max(1, ms / 6) : ms) * 1000) }
+
 func post(_ e: CGEvent?) throws {
     guard let e else { throw Fail(message: "could not create the event") }
     if let pid = eventPid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
-    usleep(12_000)
+    pause(12)
 }
 
 // Chooses how the events of this request are delivered and returns a word for the receipt.
@@ -361,16 +365,16 @@ func bringToFront(_ w: Win) {
 
 func mouseClick(_ p: CGPoint, right: Bool, count: Int) throws {
     try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
-    usleep(60_000)
+    pause(60)
     for n in 1...count {
         let down = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseDown : .leftMouseDown, mouseCursorPosition: p, mouseButton: right ? .right : .left)
         let up = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseUp : .leftMouseUp, mouseCursorPosition: p, mouseButton: right ? .right : .left)
         down?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
         up?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
         try post(down)
-        usleep(30_000)
+        pause(30)
         try post(up)
-        usleep(60_000)
+        pause(60)
     }
 }
 
@@ -811,6 +815,10 @@ guard args.count >= 2 else {
     exit(2)
 }
 signal(SIGPIPE, SIG_IGN)
+
+// A process in the background has its sleeps stretched (a 12 ms pause between two events became
+// 50 ms and more). This one's pauses are part of how fast a person's key press shows up.
+let awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical], reason: "input events are timed")
 
 // Ask once at start, so that MiuDesk shows up in both lists in System Settings with a switch
 // to turn on. Neither call blocks; without the grants `status` says so and actions refuse.
