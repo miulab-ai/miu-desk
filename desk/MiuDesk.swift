@@ -472,6 +472,60 @@ func captureDirect(_ w: Win, _ path: String, _ pw: Int, _ ph: Int, native: Bool)
     return CGImageDestinationFinalize(dest)
 }
 
+// For a hand-off: the screen's own pixels, and after the first picture only the part that changed.
+// A blinking cursor or a typed letter is then a few kilobytes instead of the whole window.
+// `key` names who is watching (each keeps its own "last picture"); `full` asks for all of it again.
+// Returns pixelW, pixelH and either same (nothing changed, no file written) or patch [x, y, w, h]
+// in pixels from the top-left, whose picture is at `path`. nil: could not take the picture this way.
+var lastPictures: [String: (w: Int, h: Int, rowBytes: Int, data: Data)] = [:]
+
+func captureDelta(_ w: Win, _ path: String, key: String, full: Bool) -> [String: Any]? {
+    guard let fn = windowImage else { return nil }
+    let shot = w.id == 0
+        ? fn(CGDisplayBounds(CGMainDisplayID()), CGWindowListOption.optionOnScreenOnly.rawValue, kCGNullWindowID, 0)
+        : fn(CGRect.null, CGWindowListOption.optionIncludingWindow.rawValue, UInt32(w.id), CGWindowImageOption.boundsIgnoreFraming.rawValue)
+    guard let image = shot?.takeRetainedValue(), image.width > 1 else { return nil }
+    let pw = image.width, ph = image.height
+    guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+          let base = ctx.data else { return nil }
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+    let rowBytes = ctx.bytesPerRow
+    var x0 = 0, y0 = 0, x1 = pw, y1 = ph   // the changed box, x1 and y1 exclusive
+    if !full, let prev = lastPictures[key], prev.w == pw, prev.h == ph, prev.rowBytes == rowBytes {
+        let same: Bool = prev.data.withUnsafeBytes { old in
+            guard let o = old.baseAddress else { return false }
+            let row = { (y: Int) in memcmp(base + y * rowBytes, o + y * rowBytes, pw * 4) != 0 }
+            var top = 0
+            while top < ph, !row(top) { top += 1 }
+            if top == ph { return true }
+            var bottom = ph - 1
+            while bottom > top, !row(bottom) { bottom -= 1 }
+            var left = pw, right = -1
+            for y in top...bottom {
+                let a = (base + y * rowBytes).assumingMemoryBound(to: UInt32.self), b = (o + y * rowBytes).assumingMemoryBound(to: UInt32.self)
+                var l = 0
+                while l < left, a[l] == b[l] { l += 1 }
+                if l < left { left = l }
+                var r = pw - 1
+                while r > right, a[r] == b[r] { r -= 1 }
+                if r > right { right = r }
+            }
+            // Out to a multiple of 16 with a margin, so the patch's edges do not show against what is around it.
+            x0 = max(0, (left - 8) / 16 * 16); y0 = max(0, (top - 8) / 16 * 16)
+            x1 = min(pw, (right + 8) / 16 * 16 + 16); y1 = min(ph, (bottom + 8) / 16 * 16 + 16)
+            return false
+        }
+        if same { return ["pixelW": pw, "pixelH": ph, "same": true] }
+    }
+    lastPictures[key] = (pw, ph, rowBytes, Data(bytes: base, count: rowBytes * ph))
+    if lastPictures.count > 8 { lastPictures = lastPictures.filter { $0.key == key } }
+    guard let whole = ctx.makeImage(), let part = whole.cropping(to: CGRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)),
+          let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.jpeg" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, part, [kCGImageDestinationLossyCompressionQuality: 0.6] as CFDictionary)
+    guard CGImageDestinationFinalize(dest) else { return nil }
+    return ["pixelW": pw, "pixelH": ph, "patch": [x0, y0, x1 - x0, y1 - y0]]
+}
+
 func capture(_ w: Win, _ path: String, native: Bool = false) throws -> (Int, Int) {
     try needScreen()
     let f = frame(of: w)
@@ -510,7 +564,12 @@ func state(_ req: [String: Any]) throws -> [String: Any] {
     }
     if let path = req["shot"] as? String {
         guard path.hasPrefix("/") else { throw Fail(message: "shot needs an absolute path") }
-        do { _ = try capture(w, path, native: (req["native"] as? Bool) ?? false); reply["shot"] = path } catch let e as Fail { reply["shotError"] = e.message }
+        if let key = req["delta"] as? String, CGPreflightScreenCaptureAccess(), let d = captureDelta(w, path, key: key, full: (req["full"] as? Bool) ?? false) {
+            for (k, v) in d { reply[k] = v }
+            if d["same"] == nil { reply["shot"] = path }
+        } else {
+            do { _ = try capture(w, path, native: (req["native"] as? Bool) ?? false); reply["shot"] = path } catch let e as Fail { reply["shotError"] = e.message }
+        }
     }
     return reply
 }

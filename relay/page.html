@@ -34,7 +34,7 @@
   <button id="zoom" title="放大或缩小画面">放大</button>
   <button id="done">我弄好了</button>
 </header>
-<div id="stage"><img id="screen" alt="" draggable="false"></div>
+<div id="stage"><canvas id="screen" width="2" height="2"></canvas></div>
 <footer>
   <input id="text" placeholder="在这里打字，再点发送" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
   <button id="sendtext">发送</button>
@@ -59,55 +59,108 @@
   let guest = sessionStorage.getItem("guest");
   if (!guest) { guest = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/[+/=]/g, "x"); sessionStorage.setItem("guest", guest); }
   const base = `/h/${id}`;
-  let size = { w: 1, h: 1 }, over = false, last = null, ws = null, got = 0, shown = 0, failures = 0;
+  let size = { w: 1, h: 1 }, over = false, last = null, ws = null, failures = 0;
+  let pc = null, dc = null;   // the direct connection to the Mac, when there is one
 
-  async function send(event) {
-    if (over || !ws || ws.readyState !== 1) return;
+  async function seal(event) {
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(event))));
     const out = new Uint8Array(12 + sealed.length);
     out.set(iv); out.set(sealed, 12);
-    if (ws && ws.readyState === 1) ws.send(out);
+    return out;
+  }
+  // Input goes straight to the Mac when connected to it, else through the relay.
+  async function send(event) {
+    if (over) return;
+    const out = await seal(event);
+    if (dc && dc.readyState === "open") dc.send(out);
+    else if (ws && ws.readyState === 1) ws.send(out);
   }
 
-  const img = $("screen"), stage = $("stage");
+  const img = $("screen"), stage = $("stage"), pen = img.getContext("2d");
   // The window at its own size, one point to one CSS pixel, shrunk only when the page is narrower.
   // A small window is not blown up to fill the page; "放大" enlarges it.
   let zoom = 1;
   function layout() { img.style.width = `${Math.round(Math.min(stage.clientWidth, size.w) * zoom)}px`; }
-  async function show(data) {
-    const n = ++got;
+
+  // How the line is doing, shown small in the header.
+  const pings = new Map();
+  let lag = null, pictures = 0, rate = 0, pingNo = 0, isDirect = false;
+  function meter() { $("meter").textContent = lag === null ? "" : `${isDirect ? "直连" : "中转"} · 往返 ${lag} ms · ${rate} 张/秒`; }
+  setInterval(() => { rate = Math.round(pictures / 2); pictures = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
+
+  // Pictures are put up in the order the Mac made them: the first is the whole window, later
+  // ones only the part that changed, drawn over it.
+  let chain = Promise.resolve(), lastN = 0, whole = false;
+  function show(data) { chain = chain.then(() => put(data)).catch(() => {}); }
+  async function put(data) {
+    if (over) return;
     const buf = new Uint8Array(data);
     let plain;
     try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
     catch { over = true; return say("这个链接的密钥不对，打不开画面。请让助理重新发一个。"); }
-    if (n < shown) return;   // a newer picture is already up
-    shown = n;
     const len = new DataView(plain.buffer).getUint32(0);
     const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
     if (head.closed) { over = true; return say(head.closed); }
-    if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
+    if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
+    if (head.rtc) return introduce(head.rtc);
+    if (!head.n || head.n <= lastN) return;   // one that came the slow way after a newer one
+    lastN = head.n;
+    const bitmap = await createImageBitmap(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
+    const pw = head.pw || bitmap.width, ph = head.ph || bitmap.height;
+    const all = !head.patch || (head.patch[0] === 0 && head.patch[1] === 0 && head.patch[2] === pw && head.patch[3] === ph);
+    if (img.width !== pw || img.height !== ph) { if (!all) { whole = false; return send({ t: "full" }); } img.width = pw; img.height = ph; }
+    if (!all && !whole) return send({ t: "full" });   // a part with nothing under it
+    if (all) whole = true;
+    if (head.patch) pen.drawImage(bitmap, head.patch[0], head.patch[1]); else pen.drawImage(bitmap, 0, 0, pw, ph);
+    bitmap.close();
     pictures++;
+    send({ t: "ack", n: head.n });
     if (size.w !== head.w || size.h !== head.h) { size = { w: head.w, h: head.h }; layout(); }
     $("what").innerHTML = "";
     $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
-    const url = URL.createObjectURL(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
-    const old = img.src;
-    img.src = url;
-    if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
   }
-  // How the line is doing, shown small in the header: the way to the Mac and back, and pictures a second.
-  const pings = new Map();
-  let lag = null, pictures = 0, rate = 0, pingNo = 0;
-  function meter() { $("meter").textContent = lag === null ? "" : `往返 ${lag} ms · ${rate} 张/秒`; }
-  setInterval(() => { rate = Math.round(pictures / 2); pictures = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
 
-  // One connection, kept open: pictures arrive on it as they are taken, input leaves on it at once.
+  // The direct connection: offered to the Mac through the relay, sealed. Without it, or until it
+  // is up, everything goes through the relay.
+  function introduce(rtc) {
+    if (!pc) return;
+    if (rtc.desc) pc.setRemoteDescription(rtc.desc).catch(() => {});
+    else if (rtc.cand) pc.addIceCandidate(rtc.cand).catch(() => {});
+  }
+  async function reach() {
+    if (!window.RTCPeerConnection || over) return;
+    try { pc && pc.close(); } catch {}
+    const mine = pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"] }] });
+    const ch = mine.createDataChannel("h");
+    ch.binaryType = "arraybuffer";
+    let parts = [];
+    ch.onmessage = (m) => {
+      if (typeof m.data === "string") return;
+      const piece = new Uint8Array(m.data);
+      parts.push(piece.subarray(1));
+      if (piece[0] !== 1) return;
+      const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+      let at = 0; for (const p of parts) { all.set(p, at); at += p.length; }
+      parts = [];
+      show(all.buffer);
+    };
+    ch.onopen = () => { if (pc === mine) dc = ch; };
+    ch.onclose = () => { if (dc === ch) { dc = null; isDirect = false; send({ t: "full" }); } };
+    mine.onicecandidate = (e) => { if (e.candidate && ws && ws.readyState === 1) seal({ t: "rtc", cand: e.candidate.toJSON() }).then((b) => ws && ws.readyState === 1 && ws.send(b)); };
+    mine.onconnectionstatechange = () => { if (mine.connectionState === "failed" && pc === mine) { dc = null; isDirect = false; } };
+    await mine.setLocalDescription(await mine.createOffer());
+    const out = await seal({ t: "rtc", desc: { type: mine.localDescription.type, sdp: mine.localDescription.sdp } });
+    if (ws && ws.readyState === 1) ws.send(out);
+  }
+
+  // The relay: one connection, kept open. It introduces the two ends and carries everything
+  // whenever they cannot reach each other.
   function frames() {
     if (over) return;
     const w = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/guest?c=${guest}`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { ws = w; failures = 0; };
+    w.onopen = () => { ws = w; failures = 0; reach().catch(() => {}); };
     w.onmessage = (m) => { if (typeof m.data !== "string") show(m.data); };
     w.onclose = (e) => {
       if (ws === w) ws = null;

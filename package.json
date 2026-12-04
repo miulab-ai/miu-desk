@@ -11,5 +11,8 @@
   },
   "scripts": {
     "test": "node test/test.mjs"
+  },
+  "optionalDependencies": {
+    "node-datachannel": "^0.33.7"
   }
 }

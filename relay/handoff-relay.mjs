@@ -6,13 +6,14 @@
 //
 //   GET /h/<id>                    the page
 //   WS  /h/<id>/host               the host. Its first message is {"hostKey": …}, which opens the
-//                                  session (or rejoins it). After that every binary message is the
-//                                  newest picture, sealed; the text message "end" ends the hand-off.
+//                                  session (or rejoins it). After that every binary message is sealed
+//                                  and passed on to the guest; the text message "end" ends the hand-off.
 //                                  It is sent {"watching": true|false} and the guest's sealed input.
 //   WS  /h/<id>/guest?c=<guest>    the guest: receives pictures, sends sealed input events.
 //
 // A WebSocket each way, so a picture or a key press crosses in one direction without waiting for
-// a request to come back. No packages: the few lines of the protocol needed are below.
+// a request to come back. The two ends also use it to set up a direct connection between them
+// (the page allows WebRTC for that); when that works, this process only sees the introduction. No packages: the few lines of the protocol needed are below.
 // The first browser to open a link is the only one served. Nothing is written to disk.
 // Close codes: 4403 not yours, 4404 no such hand-off, 4410 ended.
 import http from "node:http";
@@ -24,7 +25,7 @@ const BIND = process.env.BIND ?? "127.0.0.1";
 const PAGE = fs.readFileSync(new URL("./page.html", import.meta.url));
 const ID = /^[A-Za-z0-9_-]{20,64}$/;
 const MAX_FRAME = 3 << 20, MAX_EVENT = 16 << 10;
-const HOST_GONE_MS = 90_000, LIFE_MS = 30 * 60_000, BEHIND = 256 << 10;
+const HOST_GONE_MS = 90_000, LIFE_MS = 30 * 60_000;
 
 const sessions = new Map();
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
@@ -100,19 +101,6 @@ function end(id, s) {
   setTimeout(() => sessions.delete(id), 60_000).unref();
 }
 
-/** Sends the guest the newest picture it has not had. A guest that is behind skips the ones in between. */
-function push(s) {
-  const g = s.guest;
-  if (!g || !s.pending) return;
-  if (g.socket.writableLength > BEHIND) {
-    if (!g.waiting) { g.waiting = true; g.socket.once("drain", () => { g.waiting = false; push(s); }); }
-    return;
-  }
-  const picture = s.pending;
-  s.pending = null;
-  g.send(picture);
-}
-
 setInterval(() => {
   const now = Date.now();
   for (const [id, s] of sessions) {
@@ -151,7 +139,7 @@ server.on("upgrade", (req, socket) => {
         try { hostKey = JSON.parse(msg).hostKey; } catch {}
         if (typeof hostKey !== "string" || hostKey.length < 20) return conn.close(4403);
         let found = sessions.get(id);
-        if (!found) { found = { hostKey: sha(hostKey), host: null, hostGone: 0, guest: null, guestId: null, frame: null, pending: null, created: Date.now(), ended: false }; sessions.set(id, found); }
+        if (!found) { found = { hostKey: sha(hostKey), host: null, hostGone: 0, guest: null, guestId: null, created: Date.now(), ended: false }; sessions.set(id, found); }
         if (sha(hostKey) !== found.hostKey) return conn.close(4403);
         if (found.ended) return conn.close(4410);
         s = found;
@@ -161,8 +149,7 @@ server.on("upgrade", (req, socket) => {
         return conn.send(JSON.stringify({ watching: !!s.guest }));
       }
       if (typeof msg === "string") { if (msg === "end") end(id, s); return; }
-      s.frame = s.pending = msg;
-      push(s);
+      s.guest?.send(msg);   // the host sends the next picture only once the guest has shown one, so nothing piles up here
     }, () => { if (s && s.host === conn) { s.host = null; s.hostGone = Date.now(); } });
     return;
   }
@@ -181,9 +168,7 @@ server.on("upgrade", (req, socket) => {
   const old = s.guest;
   s.guest = conn;
   old?.close(1000);
-  s.host?.send(JSON.stringify({ watching: true }));
-  s.pending = s.frame;
-  push(s);
+  s.host?.send(JSON.stringify({ watching: true }));   // the host answers with a whole picture
 });
 
 server.listen(PORT, BIND, () => console.log(`hand-off relay on http://${BIND}:${PORT}`));

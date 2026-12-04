@@ -3,7 +3,12 @@
 //
 // Three parties. This file is the host: a small process on the Mac, started by handOff() and
 // stopped by takeBack(). It takes pictures of the window through Miu Desk and sends the owner's
-// input back to Miu Desk (needs Node 22 or newer, for its WebSocket). The relay (relay/handoff-relay.mjs, on a machine both sides can reach)
+// input back to Miu Desk (needs Node 22 or newer, for its WebSocket).
+//
+// Pictures and input go straight between the Mac and the owner's browser when the two can reach
+// each other (a WebRTC data channel: on the same network, or through most home routers); the
+// relay then only introduces them. When they cannot, everything goes through the relay, which
+// is slower. Direct connections need the optional package node-datachannel. The relay (relay/handoff-relay.mjs, on a machine both sides can reach)
 // passes messages between the host and the owner's browser. Both connect out to it, so the Mac
 // opens no port. Everything is sealed with a key that exists only here and in the part of the
 // link after #, which a browser does not send to any server: the relay sees neither the
@@ -27,7 +32,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function relay() {
   const conf = readJson(join(HOME, "config.json"), {})?.handoff || {};
   const base = (process.env.MIU_USE_RELAY || conf.relay || "").replace(/\/+$/, "");
-  return base ? { base, link: (process.env.MIU_USE_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
+  const stun = Array.isArray(conf.stun) ? conf.stun : ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"];
+  return base ? { base, stun, link: (process.env.MIU_USE_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
 }
 
 /** Starts the host for one Mac window ({ window }) or one browser tab ({ kind: "tab", space, label }). Returns { url, minutes }, or null when no relay is configured. */
@@ -35,7 +41,7 @@ export async function startHandoff({ kind = "mac", window, space, label, app, re
   const r = relay();
   if (!r) return null;
   await stopHandoff();
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, kind, window, space, label, app, reason, started: Date.now(), done: false };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, kind, window, space, label, app, reason, started: Date.now(), done: false };
   fs.mkdirSync(RUN, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
@@ -83,15 +89,24 @@ async function host(path) {
 
   // One connection out to the relay, kept open: pictures go up it, the owner's input comes down.
   let ws = null, watching = false, over = false, lastHash = "";
+  let pc = null, dc = null;                              // the direct connection, when there is one
+  let seq = 0, acked = 0, needFull = true, lastSend = 0; // pictures sent, pictures the browser has shown
   let wake = () => {};
   const nap = (ms) => new Promise((r) => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
   const up = () => ws && ws.readyState === 1;
+  const direct = () => { try { return !!dc && dc.isOpen(); } catch { return false; } };
+  // A picture or a notice to the browser: straight to it when connected, else through the relay.
+  // The direct channel carries it in pieces of 16 KB, each led by one byte: 1 on the last piece.
+  const toBrowser = (buf) => {
+    if (direct()) { for (let at = 0; at < buf.length; at += 16000) { const end = Math.min(buf.length, at + 16000); dc.sendMessageBinary(Buffer.concat([Buffer.from([end === buf.length ? 1 : 0]), buf.subarray(at, end)])); } }
+    else if (up()) ws.send(buf);
+  };
 
   const finish = async (message, done = false) => {
     if (over) return;
     over = true;
     if (done) fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
-    try { if (up()) { ws.send(frame({ closed: message })); ws.send("end"); await sleep(500); } } catch {}
+    try { toBrowser(frame({ closed: message })); if (up()) { ws.send(frame({ closed: message })); ws.send("end"); } await sleep(500); } catch {}
     log(`over: ${message}`);
     process.exit(0);
   };
@@ -131,7 +146,8 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     key: (e) => tab(`await page.keyboard.press(A.chord);`, { chord: chord(e.combo) }),
   } : {
     type: "image/jpeg",
-    look: () => desk({ cmd: "state", text: false, shot, native: true }),   // the screen's own pixels; clicks stay in points
+    // The screen's own pixels (clicks stay in points), and after the first picture only what changed.
+    look: (full) => desk({ cmd: "state", text: false, shot, native: true, delta: state.id, full }),
     click: (e) => desk({ cmd: "click", x: e.x, y: e.y, ...(e.right ? { button: "right" } : {}), ...(e.count > 1 ? { count: 2 } : {}) }),
     drag: (e) => desk({ cmd: "drag", x: e.x, y: e.y, x2: e.x2, y2: e.y2 }),
     scroll: (e) => desk({ cmd: "scroll", x: e.x, y: e.y, dx: e.dx, dy: e.dy }),
@@ -146,10 +162,8 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     if (busy) return;
     busy = true;
     while (queue.length && !over) {
-      let e;
-      try { e = JSON.parse(open(queue.shift()).toString()); } catch { continue; }   // not sealed with our key
+      const e = queue.shift();
       const n = (v) => Number(v) || 0;
-      if (e.t === "ping") { if (up()) ws.send(frame({ pong: n(e.n) })); continue; }   // the page measures the way here and back
       let out;
       if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
       else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
@@ -163,14 +177,50 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     busy = false;
   };
 
+  // The direct connection. The browser offers, through the relay and sealed like everything
+  // else, so only the holder of the link can be the other end.
+  let ndc = null;
+  try { ndc = (await import("node-datachannel")).default; } catch { log("node-datachannel is not installed: no direct connections, everything goes through the relay"); }
+  const introduce = (e) => {
+    if (!ndc) return;
+    try {
+      if (e.desc) {
+        try { pc?.close(); } catch {}
+        dc = null;
+        const mine = pc = new ndc.PeerConnection("host", { iceServers: state.stun || [] });
+        mine.onLocalDescription((sdp, type) => { if (up()) ws.send(frame({ rtc: { desc: { sdp, type } } })); });
+        mine.onLocalCandidate((candidate, mid) => { if (up()) ws.send(frame({ rtc: { cand: { candidate, sdpMid: mid } } })); });
+        mine.onDataChannel((ch) => {
+          ch.onMessage((m) => { if (typeof m !== "string") incoming(Buffer.from(m)); });
+          ch.onClosed(() => { if (dc === ch) { dc = null; needFull = true; acked = seq; log("direct connection closed, back to the relay"); wake(); } });
+          const ready = () => { if (pc !== mine) return; dc = ch; needFull = true; acked = seq; log("direct connection open"); wake(); };
+          if (ch.isOpen()) ready(); else ch.onOpen(ready);
+        });
+        mine.setRemoteDescription(String(e.desc.sdp), String(e.desc.type));
+      } else if (e.cand && pc) pc.addRemoteCandidate(String(e.cand.candidate), String(e.cand.sdpMid ?? "0"));
+    } catch (err) { log(`direct connection: ${err.message}`); }
+  };
+
+  // Something sealed from the browser, by either way.
+  function incoming(buf) {
+    let e;
+    try { e = JSON.parse(open(buf).toString()); } catch { return; }   // not sealed with our key
+    if (e.t === "ack") { acked = Math.max(acked, Math.min(seq, Number(e.n) || 0)); return wake(); }
+    if (e.t === "full") { needFull = true; acked = seq; return wake(); }
+    if (e.t === "ping") return toBrowser(frame({ pong: Number(e.n) || 0, direct: direct() }));
+    if (e.t === "rtc") return introduce(e);
+    queue.push(e);
+    pump();
+  }
+
   const connect = () => {
     if (over) return;
     const w = new WebSocket(`${state.relay.replace(/^http/, "ws")}/h/${state.id}/host`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { w.send(JSON.stringify({ hostKey: state.hostKey })); ws = w; lastHash = ""; wake(); };
+    w.onopen = () => { w.send(JSON.stringify({ hostKey: state.hostKey })); ws = w; needFull = true; acked = seq; wake(); };
     w.onmessage = (m) => {
-      if (typeof m.data !== "string") { queue.push(Buffer.from(m.data)); return void pump(); }
-      try { const c = JSON.parse(m.data); if (typeof c.watching === "boolean") { watching = c.watching; wake(); } } catch {}
+      if (typeof m.data !== "string") return incoming(Buffer.from(m.data));
+      try { const c = JSON.parse(m.data); if (typeof c.watching === "boolean") { watching = c.watching; if (watching) { needFull = true; acked = seq; } wake(); } } catch {}
     };
     w.onerror = () => {};
     w.onclose = (e) => {
@@ -182,12 +232,19 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
   };
   connect();
 
-  // Pictures: a new one whenever what is shown looks different. While the owner is watching, look
-  // often, and right after each thing they do; otherwise only keep the relay's copy fresh.
+  // Pictures: all of the window once, then only what changed. At most two are on their way at a
+  // time: the next waits until the browser says it has shown one, so a slow line shows fewer
+  // pictures instead of older ones.
   let misses = 0, same = 0;
   while (!over) {
-    if (!up()) { await nap(300); continue; }
-    const res = await target.look();
+    if (!up() && !direct()) { await nap(300); continue; }
+    if (!watching && !direct()) { await nap(1000); continue; }
+    if (seq - acked >= 2) {
+      if (Date.now() - lastSend < 4000) { await nap(40); continue; }
+      acked = seq; needFull = true;   // the browser went quiet: start over with a whole picture
+    }
+    const full = needFull;
+    const res = await target.look(full);
     if (!res?.ok) {
       log(`could not look: ${res?.error || "no answer"}`);
       if (++misses >= 3) return finish(state.kind === "tab" ? "这个网页已经关掉了。" : "这个窗口已经关掉了。");
@@ -195,16 +252,20 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
       continue;
     }
     misses = 0;
-    let picture;
-    try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
-    const hash = crypto.createHash("sha1").update(picture).digest("hex");
-    if (hash === lastHash) same++;
-    else if (up() && ws.bufferedAmount < 64_000) {   // a slow line skips pictures instead of queueing them
-      ws.send(frame({ w: res.frameW, h: res.frameH, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));
-      lastHash = hash;
-      same = 0;
+    let changed = !res.same, picture = null;
+    if (changed) {
+      try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
+      if (!res.patch) {   // a whole picture every time (a browser tab): send it only when it differs
+        const hash = crypto.createHash("sha1").update(picture).digest("hex");
+        changed = full || hash !== lastHash;
+        lastHash = hash;
+      }
     }
-    await nap(!watching ? 2000 : same < 30 ? 50 : 250);
+    if (changed) {
+      toBrowser(frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));
+      needFull = false; lastSend = Date.now(); same = 0;
+    } else same++;
+    await nap(same < 40 ? 30 : 250);
   }
 }
 
