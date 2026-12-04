@@ -1,0 +1,22 @@
+# /etc/systemd/system/miu-handoff.service
+[Unit]
+Description=miu-use hand-off relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+DynamicUser=true
+WorkingDirectory=/opt/miu-handoff
+Environment=PORT=8791
+Environment=BIND=127.0.0.1
+ExecStart=/usr/bin/node handoff-relay.mjs
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+MemoryMax=200M
+
+[Install]
+WantedBy=multi-user.target

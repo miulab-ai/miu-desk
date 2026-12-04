@@ -1,0 +1,5 @@
+# Add to /etc/caddy/Caddyfile: the certificate. A picture or an input event can be waited for
+# up to 25 seconds, which is inside Caddy's defaults.
+relay.example.com {
+	reverse_proxy 127.0.0.1:8791
+}
