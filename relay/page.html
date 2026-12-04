@@ -17,7 +17,7 @@
   #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #what small { color: var(--dim); }
   #stage { flex: 1; overflow: auto; background: #111; -webkit-overflow-scrolling: touch; }
-  #screen { display: block; width: 100%; height: auto; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #screen { display: block; margin: 0 auto; height: auto; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   #stage.drag #screen { touch-action: none; cursor: grab; }
   button { font: inherit; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
   button.on { background: var(--on); border-color: var(--on); color: #fff; }
@@ -70,6 +70,10 @@
   }
 
   const img = $("screen"), stage = $("stage");
+  // The window at its own size, one point to one CSS pixel, shrunk only when the page is narrower.
+  // A small window is not blown up to fill the page; "放大" enlarges it.
+  let zoom = 1;
+  function layout() { img.style.width = `${Math.round(Math.min(stage.clientWidth, size.w) * zoom)}px`; }
   async function show(data) {
     const n = ++got;
     const buf = new Uint8Array(data);
@@ -81,7 +85,7 @@
     const len = new DataView(plain.buffer).getUint32(0);
     const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
     if (head.closed) { over = true; return say(head.closed); }
-    size = { w: head.w, h: head.h };
+    if (size.w !== head.w || size.h !== head.h) { size = { w: head.w, h: head.h }; layout(); }
     $("what").innerHTML = "";
     $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
     const url = URL.createObjectURL(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
@@ -145,8 +149,8 @@
   });
 
   $("dragmode").onclick = () => { dragMode = !dragMode; $("dragmode").classList.toggle("on", dragMode); stage.classList.toggle("drag", dragMode); };
-  let zoom = 1;
-  $("zoom").onclick = () => { zoom = zoom >= 3 ? 1 : zoom + 1; img.style.width = `${zoom * 100}%`; $("zoom").textContent = zoom === 1 ? "放大" : `${zoom}×`; };
+  $("zoom").onclick = () => { zoom = zoom >= 3 ? 1 : zoom + 1; layout(); $("zoom").textContent = zoom === 1 ? "放大" : `${zoom}×`; };
+  addEventListener("resize", layout);
   $("done").onclick = async () => { await send({ t: "done" }); over = true; say("已经交还给助理，可以关掉这个页面。"); };
   frames();
 })();
