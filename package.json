@@ -1,0 +1,15 @@
+{
+  "name": "miu-use",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "One script interface for an agent to operate a Mac's apps and an Android phone: accessibility tree in, clicks and keys out.",
+  "bin": {
+    "miu-use": "bin/miu-use"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node test/test.mjs"
+  }
+}

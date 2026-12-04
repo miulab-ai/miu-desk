@@ -1,0 +1,765 @@
+// MiuDesk: the one process on this Mac that holds the Screen Recording and Accessibility
+// grants. Anything running as this user (the harness, a Worker, a person over SSH) sees and
+// operates the desktop through it with `miu-use`, without grants of its own.
+//
+// The unit of work is a window, not the screen:
+//   apps                      which apps are running and which windows they have
+//   state <window>            a screenshot of that window plus its accessibility tree as text,
+//                             every line carrying an [index]
+//   click / type / set / ...  act on an [index] from the latest state of that window, or on a
+//                             coordinate in that window's screenshot
+// Acting on an index goes through the accessibility API where the element supports it (no
+// pointer, no focus needed); coordinates and typing fall back to synthetic input events, for
+// which the window is brought to the front first. Window 0 is the whole main display, for
+// things that are not an app window (system dialogs, the login screen).
+//
+// Indexes are stable: an element keeps its [index] from one state to the next for as long as
+// it exists, so a caller can compare two states line by line and keep using an index it saw.
+//
+// Some apps are off limits (terminals, the keychain, System Settings by default; see `policy`),
+// and nothing is ever typed into a password field: those are for the owner.
+//
+// Protocol: a Unix socket only this user can open; one JSON object per connection, one reply.
+// The binary is signed with a fixed identity so that rebuilding it keeps the grants.
+
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+let maxFrameWidth = 1600.0
+let maxElements = 600
+let maxTreeChars = 60_000
+
+struct Fail: Error { let message: String }
+
+// MARK: - small helpers
+
+func run(_ path: String, _ args: [String]) -> (Int32, String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardError = pipe
+    p.standardOutput = pipe
+    do { try p.run() } catch { return (-1, "\(error)") }
+    p.waitUntilExit()
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    return (p.terminationStatus, out.trimmingCharacters(in: .whitespacesAndNewlines))
+}
+
+func needAX() throws {
+    if !AXIsProcessTrusted() { throw Fail(message: "Accessibility is not granted to MiuDesk (System Settings > Privacy & Security > Accessibility)") }
+}
+
+func needScreen() throws {
+    if !CGPreflightScreenCaptureAccess() {
+        throw Fail(message: "Screen Recording is not granted to MiuDesk (System Settings > Privacy & Security > Screen & System Audio Recording)")
+    }
+}
+
+func clip(_ s: String, _ n: Int) -> String {
+    let flat = s.replacingOccurrences(of: "\n", with: "⏎ ")
+    return flat.count > n ? String(flat.prefix(n)) + "…" : flat
+}
+
+// MARK: - windows
+
+struct Win {
+    let id: Int
+    let pid: pid_t
+    let app: String
+    let title: String
+    let bounds: CGRect   // screen points, origin top-left of the main display
+    let layer: Int
+}
+
+let noiseOwners: Set<String> = ["Window Server", "Dock", "Control Center", "SystemUIServer", "Spotlight", "Notification Center", "WindowManager", "Wallpaper", "MiuDesk"]
+
+func windows() -> [Win] {
+    guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    var out: [Win] = []
+    for w in raw {
+        guard let id = w[kCGWindowNumber as String] as? Int, let pid = w[kCGWindowOwnerPID as String] as? Int,
+              let b = w[kCGWindowBounds as String] as? [String: Any], let rect = CGRect(dictionaryRepresentation: b as CFDictionary) else { continue }
+        let owner = w[kCGWindowOwnerName as String] as? String ?? "?"
+        if noiseOwners.contains(owner) || rect.width < 60 || rect.height < 40 { continue }
+        if let alpha = w[kCGWindowAlpha as String] as? Double, alpha < 0.05 { continue }
+        out.append(Win(id: id, pid: pid_t(pid), app: owner, title: w[kCGWindowName as String] as? String ?? "", bounds: rect, layer: w[kCGWindowLayer as String] as? Int ?? 0))
+    }
+    return out   // front to back
+}
+
+func mainDisplay() -> CGRect { CGDisplayBounds(CGMainDisplayID()) }
+
+func findWindow(_ id: Int) throws -> Win {
+    if id == 0 { return Win(id: 0, pid: 0, app: "screen", title: "whole display", bounds: mainDisplay(), layer: 0) }
+    guard let w = windows().first(where: { $0.id == id }) else { throw Fail(message: "no window \(id) on screen now; run `apps` for the current list") }
+    return w
+}
+
+// Screenshots are handed out at most maxFrameWidth wide; `scale` converts a coordinate in that
+// frame back to screen points.
+func frame(of w: Win) -> (w: Int, h: Int, scale: Double) {
+    let fw = min(Double(w.bounds.width), maxFrameWidth)
+    let scale = Double(w.bounds.width) / fw
+    return (Int(fw.rounded()), Int((Double(w.bounds.height) / scale).rounded()), scale)
+}
+
+func screenPoint(_ w: Win, _ x: Double, _ y: Double) -> CGPoint {
+    let f = frame(of: w)
+    let px = Double(w.bounds.minX) + min(max(x, 0), Double(f.w - 1)) * f.scale
+    let py = Double(w.bounds.minY) + min(max(y, 0), Double(f.h - 1)) * f.scale
+    return CGPoint(x: px, y: py)
+}
+
+// MARK: - accessibility
+
+func attr(_ e: AXUIElement, _ name: String) -> AnyObject? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(e, name as CFString, &v) == .success ? v : nil
+}
+
+func axString(_ e: AXUIElement, _ name: String) -> String {
+    guard let v = attr(e, name) else { return "" }
+    if let s = v as? String { return s }
+    if let n = v as? NSNumber { return n.stringValue }
+    return ""
+}
+
+func axFrame(_ e: AXUIElement) -> CGRect? {
+    guard let p = attr(e, "AXPosition"), let s = attr(e, "AXSize"), CFGetTypeID(p) == AXValueGetTypeID(), CFGetTypeID(s) == AXValueGetTypeID() else { return nil }
+    var pt = CGPoint.zero, sz = CGSize.zero
+    guard AXValueGetValue(p as! AXValue, .cgPoint, &pt), AXValueGetValue(s as! AXValue, .cgSize, &sz) else { return nil }
+    return CGRect(origin: pt, size: sz)
+}
+
+func axActions(_ e: AXUIElement) -> [String] {
+    var names: CFArray?
+    guard AXUIElementCopyActionNames(e, &names) == .success, let list = names as? [String] else { return [] }
+    return list
+}
+
+func axChildren(_ e: AXUIElement) -> [AXUIElement] { (attr(e, "AXChildren") as? [AXUIElement]) ?? [] }
+
+func axApp(_ pid: pid_t) -> AXUIElement {
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetMessagingTimeout(app, 1.5)
+    return app
+}
+
+// The accessibility window that is the given on-screen window: matched by frame, since the
+// public API has no window-number lookup.
+func axWindow(_ w: Win) -> AXUIElement? {
+    let app = axApp(w.pid)
+    let list = (attr(app, "AXWindows") as? [AXUIElement]) ?? []
+    var best: AXUIElement?, bestDelta = 40.0
+    for el in list {
+        guard let f = axFrame(el) else { continue }
+        let d = abs(f.minX - w.bounds.minX) + abs(f.minY - w.bounds.minY) + abs(f.width - w.bounds.width) + abs(f.height - w.bounds.height)
+        if d < bestDelta { best = el; bestDelta = d }
+    }
+    return best ?? (attr(app, "AXFocusedWindow") as! AXUIElement?) ?? list.first
+}
+
+let alwaysShown: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXSecureTextField", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXMenuButton",
+                                "AXLink", "AXSlider", "AXComboBox", "AXSearchField", "AXSwitch", "AXToggle", "AXDisclosureTriangle", "AXIncrementor", "AXTab", "AXMenuItem"]
+let mainActions: Set<String> = ["AXPress", "AXShowMenu", "AXPick", "AXConfirm", "AXIncrement", "AXDecrement", "AXOpen"]
+
+struct AXKey: Hashable {
+    let el: AXUIElement
+    static func == (a: AXKey, b: AXKey) -> Bool { CFEqual(a.el, b.el) }
+    func hash(into h: inout Hasher) { h.combine(CFHash(el)) }
+}
+struct Snapshot { var elements: [Int: AXUIElement] = [:]; var ids: [AXKey: Int] = [:]; var next = 1; var win: Win }
+var snapshots: [Int: Snapshot] = [:]
+var lastNodes: [[String: Any]] = []
+
+func tree(_ w: Win) throws -> String {
+    try needAX()
+    let roots: [AXUIElement]
+    if w.id == 0 {
+        // Whole display: the frontmost app's windows, plus system dialogs that own a window.
+        var seen = Set<pid_t>(), list: [AXUIElement] = []
+        for x in windows() where seen.insert(x.pid).inserted { if let el = axWindow(x) { list.append(el) } }
+        roots = list
+    } else {
+        guard let el = axWindow(w) else { throw Fail(message: "\(w.app) exposes no accessibility window; use the screenshot and coordinates") }
+        roots = [el]
+    }
+    let f = frame(of: w)
+    let old = snapshots[w.id]
+    var snap = Snapshot(next: old?.next ?? 1, win: w)
+    var nodes: [[String: Any]] = []
+    var lines: [String] = []
+    var chars = 0
+    var truncated = false
+
+    func walk(_ e: AXUIElement, _ depth: Int) {
+        if snap.elements.count >= maxElements || chars >= maxTreeChars { truncated = true; return }
+        if depth > 40 { return }
+        let role = axString(e, "AXRole")
+        if role == "AXRuler" { return }   // dozens of tab-stop markers nobody acts on
+        let rect = axFrame(e)
+        if let rect, depth > 0, !rect.intersects(w.bounds) || rect.width < 1 || rect.height < 1 { return }
+        let title = axString(e, "AXTitle"), desc = axString(e, "AXDescription")
+        var value = role == "AXSecureTextField" ? (axString(e, "AXValue").isEmpty ? "" : "••••") : axString(e, "AXValue")
+        if role == "AXStaticText", value == title { value = "" }
+        let actions = axActions(e)
+        let shown = depth == 0 || alwaysShown.contains(role) || !title.isEmpty || !desc.isEmpty || !value.isEmpty || !mainActions.isDisjoint(with: actions)
+        var next = depth
+        if shown {
+            let key = AXKey(el: e)
+            var id = old?.ids[key] ?? 0
+            if id == 0 || snap.elements[id] != nil { id = snap.next; snap.next += 1 }
+            let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+            var node: [String: Any] = ["id": id, "depth": min(depth, 20), "role": shortRole]
+            if !title.isEmpty { node["title"] = clip(title, 80) }
+            if !desc.isEmpty, desc != title { node["desc"] = clip(desc, 60) }
+            if !value.isEmpty { node["value"] = clip(value, 120) }
+            var line = String(repeating: " ", count: min(depth, 20)) + "[\(id)] \(shortRole)"
+            if !title.isEmpty { line += " \"\(clip(title, 80))\"" }
+            if !desc.isEmpty, desc != title { line += " (\(clip(desc, 60)))" }
+            if !value.isEmpty { line += " value=\"\(clip(value, 120))\"" }
+            if let rect {
+                let x = Int(((Double(rect.minX) - Double(w.bounds.minX)) / f.scale).rounded()), y = Int(((Double(rect.minY) - Double(w.bounds.minY)) / f.scale).rounded())
+                let rw = Int((Double(rect.width) / f.scale).rounded()), rh = Int((Double(rect.height) / f.scale).rounded())
+                line += " @\(x),\(y) \(rw)×\(rh)"
+                node["x"] = x; node["y"] = y; node["w"] = rw; node["h"] = rh
+            }
+            if (attr(e, "AXEnabled") as? Bool) == false { line += " disabled"; node["disabled"] = true }
+            if (attr(e, "AXFocused") as? Bool) == true { line += " focused"; node["focused"] = true }
+            let extra = actions.filter { $0 != "AXPress" && $0 != "AXShowMenu" && !$0.contains("\n") }.map { $0.hasPrefix("AX") ? String($0.dropFirst(2)) : $0 }
+            if !extra.isEmpty { line += " actions:" + extra.prefix(4).joined(separator: ","); node["actions"] = Array(extra.prefix(4)) }
+            if actions.contains("AXPress") { node["press"] = true }
+            snap.elements[id] = e
+            snap.ids[key] = id
+            nodes.append(node)
+            lines.append(line)
+            chars += line.count + 1
+            next = depth + 1
+        }
+        for c in axChildren(e) { walk(c, next) }
+    }
+    for r in roots { walk(r, 0) }
+    snapshots[w.id] = snap
+    if snapshots.count > 40 { let live = Set(windows().map { $0.id }); for k in snapshots.keys where k != 0 && !live.contains(k) { snapshots[k] = nil } }
+    lastNodes = nodes
+    if truncated { lines.append("… tree cut at \(snap.elements.count) elements; act on what is listed, scroll, then take a new state") }
+    return lines.joined(separator: "\n")
+}
+
+func element(_ req: [String: Any], _ w: Win) throws -> AXUIElement {
+    guard let i = req["index"] as? Int else { throw Fail(message: "needs index") }
+    guard let snap = snapshots[w.id] else { throw Fail(message: "no state taken for window \(w.id) yet; run `state \(w.id)` first") }
+    guard let el = snap.elements[i] else { throw Fail(message: "element \(i) is not in the latest state of window \(w.id) (it may have gone); take a new state") }
+    return el
+}
+
+// MARK: - policy
+
+// Apps nobody operates through the bridge unless the owner says otherwise in config.json:
+//   "desk": { "deny": ["bundle.id", ...] }   replaces this list
+//   "desk": { "allow": ["bundle.id", ...] }  if present and not empty, only these may be operated
+// A guard against mistakes and against text on screen talking the agent into something, not a
+// wall: a process running as this user has other ways to do harm.
+let defaultDeny = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "io.alacritty",
+                   "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.systempreferences", "com.apple.SecurityAgent",
+                   "com.1password.1password", "com.bitwarden.desktop"]
+var configPath = ""
+
+func policy() -> (deny: Set<String>, allow: Set<String>) {
+    var deny = defaultDeny, allow: [String] = []
+    if let data = FileManager.default.contents(atPath: configPath), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let desk = obj["desk"] as? [String: Any] {
+        if let d = desk["deny"] as? [String] { deny = d }
+        if let a = desk["allow"] as? [String] { allow = a }
+    }
+    return (Set(deny.map { $0.lowercased() }), Set(allow.map { $0.lowercased() }))
+}
+
+func guardApp(_ pid: pid_t) throws {
+    guard pid != 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
+    let id = (app.bundleIdentifier ?? "").lowercased(), name = app.localizedName ?? "this app"
+    let p = policy()
+    if p.deny.contains(id) { throw Fail(message: "\(name) is off limits: the owner has not opened it to agents (terminals, password stores and system settings are closed by default). If the task needs it, ask the owner to do that step.") }
+    if !p.allow.isEmpty, !p.allow.contains(id) { throw Fail(message: "\(name) (\(id)) is not on the owner's list of apps agents may operate (desk.allow in config.json). Ask the owner.") }
+}
+
+// For the whole display (window 0) there is no one app: go by what would receive the input.
+func guardTarget(_ w: Win, at p: CGPoint? = nil) throws {
+    if w.id != 0 { try guardApp(w.pid); return }
+    if let p, let top = windows().first(where: { $0.bounds.contains(p) }) { try guardApp(top.pid); return }
+    if let front = NSWorkspace.shared.frontmostApplication { try guardApp(front.processIdentifier) }
+}
+
+let handOff = "It is a password field. Passwords are the owner's to type: hand this step to the owner."
+
+func isSecure(_ e: AXUIElement) -> Bool { axString(e, "AXRole") == "AXSecureTextField" || axString(e, "AXSubrole") == "AXSecureTextField" }
+
+// Refuses when the keyboard focus of the app that would get the keys is in a password field.
+func guardFocus(_ w: Win) throws {
+    let pid = w.id != 0 ? w.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
+    guard pid != 0, let f = attr(axApp(pid), "AXFocusedUIElement") else { return }
+    if CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement) { throw Fail(message: handOff) }
+}
+
+// MARK: - input events
+
+let source = CGEventSource(stateID: .hidSystemState)
+// Where synthetic events go: nil = the system's input stream (whatever is in front gets them);
+// a pid = straight to that process, which may be in the background.
+var eventPid: pid_t?
+
+func post(_ e: CGEvent?) throws {
+    guard let e else { throw Fail(message: "could not create the event") }
+    if let pid = eventPid { e.postToPid(pid) } else { e.post(tap: .cghidEventTap) }
+    usleep(12_000)
+}
+
+// Chooses how the events of this request are delivered and returns a word for the receipt.
+func aim(_ w: Win, _ req: [String: Any]) -> String {
+    if (req["background"] as? Bool) == true, w.id != 0 {
+        eventPid = w.pid
+        return "sent to the app in the background"
+    }
+    eventPid = nil
+    bringToFront(w)
+    return "window brought to the front"
+}
+
+// Raw events go to whatever is in front, so the target window is brought there first.
+func bringToFront(_ w: Win) {
+    guard w.id != 0 else { return }
+    if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid, windows().first(where: { $0.layer == 0 })?.id == w.id { return }
+    if let el = axWindow(w) {
+        AXUIElementPerformAction(el, "AXRaise" as CFString)
+        AXUIElementSetAttributeValue(el, "AXMain" as CFString, kCFBooleanTrue)
+    }
+    AXUIElementSetAttributeValue(axApp(w.pid), "AXFrontmost" as CFString, kCFBooleanTrue)
+    NSRunningApplication(processIdentifier: w.pid)?.activate(options: [])
+    usleep(200_000)
+}
+
+func mouseClick(_ p: CGPoint, right: Bool, count: Int) throws {
+    try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
+    usleep(60_000)
+    for n in 1...count {
+        let down = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseDown : .leftMouseDown, mouseCursorPosition: p, mouseButton: right ? .right : .left)
+        let up = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseUp : .leftMouseUp, mouseCursorPosition: p, mouseButton: right ? .right : .left)
+        down?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
+        up?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
+        try post(down)
+        usleep(30_000)
+        try post(up)
+        usleep(60_000)
+    }
+}
+
+let keyCodes: [String: CGKeyCode] = [
+    "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14, "r": 15,
+    "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "=": 24, "9": 25, "7": 26, "-": 27, "8": 28, "0": 29,
+    "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "l": 37, "j": 38, "'": 39, "k": 40, ";": 41, "\\": 42, ",": 43, "/": 44,
+    "n": 45, "m": 46, ".": 47, "`": 50,
+    "return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53,
+    "forwarddelete": 117, "home": 115, "end": 119, "pageup": 116, "pagedown": 121,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111,
+]
+
+func pressKey(_ code: CGKeyCode, _ flags: CGEventFlags) throws {
+    for down in [true, false] {
+        let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
+        e?.flags = flags
+        try post(e)
+    }
+}
+
+func typeEvents(_ text: String) throws {
+    for ch in text {
+        if ch == "\n" { try pressKey(36, []); continue }
+        let units = Array(String(ch).utf16)
+        for down in [true, false] {
+            let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
+            e?.flags = []
+            e?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            try post(e)
+        }
+    }
+}
+
+// MARK: - commands
+
+func status() -> [String: Any] {
+    let d = mainDisplay()
+    return ["ok": true, "accessibility": AXIsProcessTrusted(), "screenRecording": CGPreflightScreenCaptureAccess(),
+            "display": "\(Int(d.width))×\(Int(d.height)) points", "pid": Int(getpid())]
+}
+
+func apps() -> [String: Any] {
+    let wins = windows()
+    var lines: [String] = []
+    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+        let name = app.localizedName ?? "?"
+        lines.append("\(name)  (\(app.bundleIdentifier ?? "no bundle id"))\(app.isActive ? "  frontmost" : "")")
+        for w in wins where w.pid == app.processIdentifier {
+            lines.append("  window \(w.id)  \(Int(w.bounds.width))×\(Int(w.bounds.height))  \(w.title.isEmpty ? "(untitled)" : clip(w.title, 70))")
+        }
+    }
+    let regular = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map { $0.processIdentifier })
+    let others = wins.filter { !regular.contains($0.pid) }
+    if !others.isEmpty {
+        lines.append("other windows (system dialogs, helpers):")
+        for w in others { lines.append("  window \(w.id)  \(w.app)  \(Int(w.bounds.width))×\(Int(w.bounds.height))  \(clip(w.title, 60))") }
+    }
+    return ["ok": true, "text": lines.joined(separator: "\n")]
+}
+
+func capture(_ w: Win, _ path: String) throws -> (Int, Int) {
+    try needScreen()
+    let f = frame(of: w)
+    let args = w.id == 0 ? ["-x", "-m", "-t", "jpg", path] : ["-x", "-o", "-l", String(w.id), "-t", "jpg", path]
+    let (rc, out) = run("/usr/sbin/screencapture", args)
+    guard rc == 0, FileManager.default.fileExists(atPath: path) else { throw Fail(message: "screencapture failed: \(out)") }
+    let (rc2, out2) = run("/usr/bin/sips", ["-z", String(f.h), String(f.w), "-s", "formatOptions", "70", path])
+    guard rc2 == 0 else { throw Fail(message: "resize failed: \(out2)") }
+    return (f.w, f.h)
+}
+
+func state(_ req: [String: Any]) throws -> [String: Any] {
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    var reply: [String: Any] = ["ok": true, "window": w.id, "app": w.app, "title": w.title]
+    let f = frame(of: w)
+    reply["frameW"] = f.w
+    reply["frameH"] = f.h
+    if w.id != 0 { try guardApp(w.pid) }
+    if (req["text"] as? Bool) ?? true {
+        do {
+            var text = try tree(w)
+            // The interface may still be moving after an action: read again until two reads agree.
+            if (req["settle"] as? Bool) == true {
+                for _ in 0..<5 {
+                    usleep(180_000)
+                    let again = try tree(w)
+                    if again == text { break }
+                    text = again
+                }
+            }
+            reply["tree"] = text
+            if (req["nodes"] as? Bool) == true { reply["nodes"] = lastNodes }
+        } catch let e as Fail { reply["treeError"] = e.message }
+    }
+    if let path = req["shot"] as? String {
+        guard path.hasPrefix("/") else { throw Fail(message: "shot needs an absolute path") }
+        do { _ = try capture(w, path); reply["shot"] = path } catch let e as Fail { reply["shotError"] = e.message }
+    }
+    return reply
+}
+
+func click(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    let right = (req["button"] as? String) == "right"
+    let count = max(1, min(3, (req["count"] as? Int) ?? 1))
+    if req["index"] != nil {
+        try guardTarget(w)
+        let el = try element(req, w)
+        if !right, count == 1, axActions(el).contains("AXPress") {
+            let r = AXUIElementPerformAction(el, "AXPress" as CFString)
+            if r == .success { return ["ok": true, "how": "accessibility press"] }
+        }
+        if right, axActions(el).contains("AXShowMenu"), AXUIElementPerformAction(el, "AXShowMenu" as CFString) == .success { return ["ok": true, "how": "accessibility show-menu"] }
+        guard let rect = axFrame(el) else { throw Fail(message: "that element has no position; take a new state") }
+        let how = aim(w, req)
+        try mouseClick(CGPoint(x: rect.midX, y: rect.midY), right: right, count: count)
+        return ["ok": true, "how": "pointer click at the element's centre, \(how)"]
+    }
+    guard let x = req["x"] as? Double, let y = req["y"] as? Double else { throw Fail(message: "click needs an index, or x and y") }
+    try guardTarget(w, at: screenPoint(w, x, y))
+    let how = aim(w, req)
+    try mouseClick(screenPoint(w, x, y), right: right, count: count)
+    return ["ok": true, "how": "pointer click, \(how)"]
+}
+
+func setValue(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    try guardTarget(w)
+    let el = try element(req, w)
+    if isSecure(el) { throw Fail(message: handOff) }
+    guard let value = req["value"] as? String else { throw Fail(message: "set needs value") }
+    let r = AXUIElementSetAttributeValue(el, "AXValue" as CFString, value as CFString)
+    guard r == .success else { throw Fail(message: "this element does not accept a value (\(r.rawValue)); click it and use type instead") }
+    return ["ok": true, "how": "accessibility value"]
+}
+
+func typeText(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    guard let text = req["text"] as? String else { throw Fail(message: "type needs text") }
+    try guardTarget(w)
+    if req["index"] != nil, isSecure(try element(req, w)) { throw Fail(message: handOff) }
+    let how = aim(w, req)
+    if req["index"] != nil {
+        let el = try element(req, w)
+        if AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) != .success, let rect = axFrame(el) {
+            try mouseClick(CGPoint(x: rect.midX, y: rect.midY), right: false, count: 1)
+        }
+        usleep(120_000)
+    }
+    try guardFocus(w)
+    try typeEvents(text)
+    return ["ok": true, "how": "key events, \(how)"]
+}
+
+func key(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    guard let combo = req["combo"] as? String else { throw Fail(message: "key needs combo, e.g. cmd+shift+g or return") }
+    var flags: CGEventFlags = []
+    var code: CGKeyCode?
+    for part in combo.lowercased().split(separator: "+").map(String.init) {
+        switch part {
+        case "cmd", "command": flags.insert(.maskCommand)
+        case "shift": flags.insert(.maskShift)
+        case "alt", "opt", "option": flags.insert(.maskAlternate)
+        case "ctrl", "control": flags.insert(.maskControl)
+        case "fn": flags.insert(.maskSecondaryFn)
+        default:
+            guard let c = keyCodes[part] else { throw Fail(message: "unknown key \"\(part)\"") }
+            code = c
+        }
+    }
+    guard let code else { throw Fail(message: "combo has no key, only modifiers") }
+    try guardTarget(w)
+    let how = aim(w, req)
+    // Keys that put characters into a field are typing; shortcuts and navigation are not.
+    if flags.isDisjoint(with: [.maskCommand, .maskControl]), ![36, 48, 53, 115, 116, 119, 121, 123, 124, 125, 126].contains(Int(code)) { try guardFocus(w) }
+    for _ in 0..<max(1, min(50, (req["count"] as? Int) ?? 1)) { try pressKey(code, flags) }
+    return ["ok": true, "how": "key events, \(how)"]
+}
+
+func scroll(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    let dy = Int32((req["dy"] as? Int) ?? 0)
+    var p = CGPoint(x: w.bounds.midX, y: w.bounds.midY)
+    if req["index"] != nil, let rect = axFrame(try element(req, w)) { p = CGPoint(x: rect.midX, y: rect.midY) }
+    else if let x = req["x"] as? Double, let y = req["y"] as? Double { p = screenPoint(w, x, y) }
+    try guardTarget(w, at: p)
+    let how = aim(w, req)
+    let dx = Int32((req["dx"] as? Int) ?? 0)
+    try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
+    // Positive dy moves towards the end of the content, positive dx towards its right edge.
+    let wheel = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
+    wheel?.location = p
+    try post(wheel)
+    return ["ok": true, "how": "wheel events, \(how)"]
+}
+
+func drag(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    guard let x = req["x"] as? Double, let y = req["y"] as? Double, let x2 = req["x2"] as? Double, let y2 = req["y2"] as? Double else {
+        throw Fail(message: "drag needs x, y, x2, y2")
+    }
+    let a = screenPoint(w, x, y), b = screenPoint(w, x2, y2)
+    try guardTarget(w, at: a)
+    let how = aim(w, req)
+    try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: a, mouseButton: .left))
+    try post(CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: a, mouseButton: .left))
+    for i in 1...20 {
+        let t = Double(i) / 20
+        try post(CGEvent(mouseEventSource: source, mouseType: .leftMouseDragged, mouseCursorPosition: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), mouseButton: .left))
+    }
+    try post(CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: b, mouseButton: .left))
+    return ["ok": true, "how": "pointer drag, \(how)"]
+}
+
+func action(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    try guardTarget(w)
+    let el = try element(req, w)
+    guard let name = req["name"] as? String else { throw Fail(message: "action needs name") }
+    let have = axActions(el)
+    guard let match = have.first(where: { $0.caseInsensitiveCompare(name) == .orderedSame || $0.caseInsensitiveCompare("AX" + name) == .orderedSame }) else {
+        throw Fail(message: "this element has no action \"\(name)\" (it has: \(have.joined(separator: ", ")))")
+    }
+    let r = AXUIElementPerformAction(el, match as CFString)
+    guard r == .success else { throw Fail(message: "action failed (\(r.rawValue))") }
+    return ["ok": true, "how": "accessibility \(match)"]
+}
+
+func runningApp(_ name: String) -> NSRunningApplication? {
+    let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+    let file = { (a: NSRunningApplication) in a.bundleURL?.deletingPathExtension().lastPathComponent ?? "" }
+    return apps.first { $0.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame || $0.bundleURL?.path == name }
+        ?? apps.first { $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame || file($0).caseInsensitiveCompare(name) == .orderedSame }
+}
+
+// One app by name, bundle id or path: started if it is not running (without taking the front
+// unless asked), then its windows, front to back.
+func openApp(_ req: [String: Any]) throws -> [String: Any] {
+    guard let name = req["app"] as? String, !name.isEmpty else { throw Fail(message: "open needs an app name, bundle id or path") }
+    var app = runningApp(name)
+    var launched = false
+    if app == nil {
+        if (req["launch"] as? Bool) == false { throw Fail(message: "\(name) is not running") }
+        let target = name.hasPrefix("/") ? [name] : (name.contains(".") && !name.contains(" ") ? ["-b", name] : ["-a", name])
+        let (rc, out) = run("/usr/bin/open", ((req["background"] as? Bool) == true ? ["-g"] : []) + target)
+        guard rc == 0 else { throw Fail(message: "could not open \(name): \(out). Use a name, bundle id or path from `apps`.") }
+        launched = true
+        for _ in 0..<40 { app = runningApp(name); if app != nil { break }; usleep(250_000) }
+    }
+    guard let app else { throw Fail(message: "\(name) was started but is not among the running apps; look at `apps` for the name it runs under") }
+    try guardApp(app.processIdentifier)
+    let mine = { windows().filter { $0.pid == app.processIdentifier && $0.layer == 0 } }
+    var wins = mine()
+    // Running with no window (its last one was closed): opening it again makes most apps show one.
+    if wins.isEmpty, !launched, (req["launch"] as? Bool) != false {
+        let target = app.bundleIdentifier.map { ["-b", $0] } ?? ["-a", name]
+        _ = run("/usr/bin/open", ((req["background"] as? Bool) == true ? ["-g"] : []) + target)
+        launched = true
+    }
+    for _ in 0..<(launched ? 32 : 0) {
+        if !wins.isEmpty { break }
+        usleep(250_000)
+        wins = mine()
+    }
+    return ["ok": true, "name": app.localizedName ?? name, "bundle": app.bundleIdentifier ?? "", "pid": Int(app.processIdentifier), "launched": launched,
+            "windows": wins.map { ["id": $0.id, "title": $0.title, "w": Int($0.bounds.width), "h": Int($0.bounds.height)] as [String: Any] }]
+}
+
+func activate(_ req: [String: Any]) throws -> [String: Any] {
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    try guardTarget(w)
+    bringToFront(w)
+    return ["ok": true]
+}
+
+func menu(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    guard let name = req["app"] as? String, let app = runningApp(name) else { throw Fail(message: "menu needs the name or bundle id of a running app") }
+    try guardApp(app.processIdentifier)
+    let path = (req["path"] as? [String]) ?? []
+    guard var node = attr(axApp(app.processIdentifier), "AXMenuBar") as! AXUIElement? else { throw Fail(message: "\(name) has no menu bar") }
+    func items(_ e: AXUIElement) -> [AXUIElement] {
+        let kids = axChildren(e)
+        if kids.count == 1, axString(kids[0], "AXRole") == "AXMenu" { return axChildren(kids[0]) }
+        return kids
+    }
+    func norm(_ s: String) -> String { s.lowercased().replacingOccurrences(of: "…", with: "").replacingOccurrences(of: "...", with: "").trimmingCharacters(in: .whitespaces) }
+    for step in path {
+        guard let nextNode = items(node).first(where: { norm(axString($0, "AXTitle")) == norm(step) }) else {
+            throw Fail(message: "no menu item \"\(step)\"; here: " + items(node).map { axString($0, "AXTitle") }.filter { !$0.isEmpty }.joined(separator: " | "))
+        }
+        node = nextNode
+    }
+    // A menu or submenu is listed, never pressed: pressing it would only leave it hanging open.
+    if (req["list"] as? Bool) == true || path.isEmpty || !items(node).isEmpty {
+        return ["ok": true, "text": items(node).map { axString($0, "AXTitle") }.filter { !$0.isEmpty }.joined(separator: "\n")]
+    }
+    let r = AXUIElementPerformAction(node, "AXPress" as CFString)
+    guard r == .success else { throw Fail(message: "could not press that menu item (\(r.rawValue))") }
+    return ["ok": true, "how": "accessibility press on the menu item"]
+}
+
+func launch(_ req: [String: Any]) throws -> [String: Any] {
+    guard let name = req["app"] as? String, !name.isEmpty else { throw Fail(message: "launch needs an app name, bundle id or path") }
+    let args = name.hasPrefix("/") ? [name] : (name.contains(".") && !name.contains(" ") ? ["-b", name] : ["-a", name])
+    let (rc, out) = run("/usr/bin/open", args)
+    guard rc == 0 else { throw Fail(message: "could not open \(name): \(out)") }
+    return ["ok": true]
+}
+
+func handle(_ req: [String: Any]) -> [String: Any] {
+    do {
+        switch req["cmd"] as? String {
+        case "status": return status()
+        case "apps": return apps()
+        case "state": return try state(req)
+        case "click": return try click(req)
+        case "set": return try setValue(req)
+        case "type": return try typeText(req)
+        case "key": return try key(req)
+        case "scroll": return try scroll(req)
+        case "drag": return try drag(req)
+        case "action": return try action(req)
+        case "menu": return try menu(req)
+        case "launch": return try launch(req)
+        case "open": return try openApp(req)
+        case "activate": return try activate(req)
+        default: return ["ok": false, "error": "unknown cmd (status, apps, open, state, click, set, type, key, scroll, drag, action, menu, launch, activate)"]
+        }
+    } catch let f as Fail {
+        return ["ok": false, "error": f.message]
+    } catch {
+        return ["ok": false, "error": "\(error)"]
+    }
+}
+
+// MARK: - socket server
+
+func serve(_ path: String) -> Never {
+    unlink(path)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { fputs("socket() failed\n", stderr); exit(1) }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    guard bytes.count < MemoryLayout.size(ofValue: addr.sun_path) else { fputs("socket path too long\n", stderr); exit(1) }
+    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+        for (i, b) in bytes.enumerated() { raw[i] = b }
+    }
+    umask(0o077)
+    let len = socklen_t(MemoryLayout<sockaddr_un>.size)
+    let bound = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, len) } }
+    guard bound == 0, listen(fd, 8) == 0 else { fputs("bind/listen failed on \(path): \(String(cString: strerror(errno)))\n", stderr); exit(1) }
+    chmod(path, 0o600)
+    fputs("MiuDesk listening on \(path)\n", stderr)
+
+    while true {
+        let c = accept(fd, nil, nil)
+        if c < 0 { continue }
+        var data = Data()
+        var buf = [UInt8](repeating: 0, count: 65536)
+        while data.count < 1_000_000 {
+            let n = read(c, &buf, buf.count)
+            if n <= 0 { break }
+            data.append(buf, count: n)
+            if buf[n - 1] == 0x0A { break }
+        }
+        var reply: [String: Any]
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var req = obj
+            for k in ["x", "y", "x2", "y2"] { if let n = obj[k] as? NSNumber { req[k] = n.doubleValue } }
+            for k in ["count", "dy", "dx", "window", "index"] { if let n = obj[k] as? NSNumber { req[k] = n.intValue } }
+            reply = autoreleasepool { handle(req) }
+        } else {
+            reply = ["ok": false, "error": "request is not a JSON object"]
+        }
+        var out = (try? JSONSerialization.data(withJSONObject: reply)) ?? Data("{\"ok\":false}".utf8)
+        out.append(0x0A)
+        out.withUnsafeBytes { _ = write(c, $0.baseAddress, out.count) }
+        close(c)
+    }
+}
+
+// MARK: - main
+
+let args = CommandLine.arguments
+guard args.count >= 2 else {
+    fputs("usage: MiuDesk <socket path>\n", stderr)
+    exit(2)
+}
+signal(SIGPIPE, SIG_IGN)
+
+// Ask once at start, so that MiuDesk shows up in both lists in System Settings with a switch
+// to turn on. Neither call blocks; without the grants `status` says so and actions refuse.
+_ = CGRequestScreenCaptureAccess()
+_ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+
+// config.json sits next to run/: <home>/run/bridge.sock -> <home>/config.json
+configPath = URL(fileURLWithPath: args[1]).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("config.json").path
+
+serve(args[1])

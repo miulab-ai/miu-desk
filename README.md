@@ -1,0 +1,128 @@
+# miu-use
+
+One command that lets any agent with a shell operate **the apps on a Mac** and **an Android phone**
+with the same short scripts.
+
+```bash
+miu-use skill            # the guide, written for the agent; it reads this once
+miu-use nodejs <<'EOF'
+const notes = await use.app("Notes")        // a Mac app: binds a window, prints it as text
+await notes.click('text=New Note')
+await notes.type("buy milk")
+
+const chat = await use.phone("com.example.chat")   // the phone: same verbs, same selectors
+await chat.click('text=Send')
+EOF
+```
+
+What the agent gets back is text: one line per element, each with a ref it can act on.
+
+```
+mac · Notes · window 4120 "Notes" · 1100×720
+@1 window "Notes"
+ @2 button "New Note"
+ @3 textfield (Title)
+> click @2 button "New Note" — accessibility press
+1 change since your last snapshot (+ new, ~ changed, - gone; snapshot({ full: true }) for everything):
++ @41 statictext ="Untitled"
+```
+
+## Why
+
+- **Any model, any harness.** It is a command line. If the agent can run a shell command it can use
+  this; no MCP client, no vendor SDK.
+- **Text first.** The screen arrives as an accessibility tree, and after the first look as a diff.
+  Screenshots are the fallback, so models that are cheap or cannot see still get work done.
+- **Several steps per round trip.** The agent writes a script, not one tool call per click, and the
+  state after the last action is printed without being asked for.
+- **One interface, more than one device.** Targets, selectors, receipts and hand-off are learned
+  once.
+- **Made for a machine nobody is watching, on the owner's real accounts.** One task per device,
+  hand-off to the owner, password fields refused, sensitive apps closed by default.
+
+## What is in here
+
+```
+src/use.mjs        the script layer: targets, selectors, diffs, receipts, sessions
+src/cli.mjs        the miu-use command
+src/skill.md       the guide `miu-use skill` prints
+desk/MiuDesk.swift the Mac helper: the one process that holds the two macOS grants
+desk/install.sh    builds, signs and starts it (no sudo)
+vendor/            the Miu Bridge SDK (the phone side)
+test/              tests against a pretend helper and a pretend broker
+```
+
+| Device | Backend | State |
+|---|---|---|
+| Mac apps | **Miu Desk**, in this repository: macOS accessibility + synthetic input, public APIs only | new; tests run against a stand-in, plus manual runs on TextEdit. Not yet tried: drag, background input, Electron apps |
+| Android phone | [Miu Bridge](https://github.com/js8544/miu-bridge), a separate project | adapter written against its SDK |
+| Browser tabs | none yet | use your browser tool; an adapter is planned |
+
+## Install
+
+Needs Node 20 or later. The Mac backend needs macOS and the Xcode command line tools.
+
+```bash
+git clone <this repository> && cd miu-use
+ln -s "$PWD/bin/miu-use" /usr/local/bin/miu-use     # or anywhere on PATH
+desk/install.sh                                      # builds and starts Miu Desk
+```
+
+Then, once, in **System Settings > Privacy & Security**, turn **MiuDesk** on under **Accessibility**
+and under **Screen & System Audio Recording**. `miu-use status` shows whether both are granted.
+
+`install.sh` signs the helper with a self-signed identity kept in its own keychain, so rebuilding it
+does not lose the grants.
+
+For the phone, install Miu Bridge on it, tap "连接一个 agent", and set `MIU_BRIDGE_URL` and
+`MIU_BRIDGE_TOKEN`.
+
+## Configuration
+
+Everything lives under `~/.miu-use` (`MIU_USE_HOME`). `config.json` there:
+
+```json
+{ "desk": { "input": "front", "deny": ["com.apple.Terminal"], "allow": [] } }
+```
+
+- `input`: `"front"` (default) brings a window to the front before pointer and keyboard events,
+  which every app understands. `"background"` sends them to the app's process without raising it; it
+  keeps the screen free for a person, and some apps ignore events delivered that way.
+- `deny`: bundle ids agents may not operate. Leaving it out keeps the default: terminals, password
+  managers, Keychain Access, System Settings.
+- `allow`: when not empty, only these bundle ids may be operated.
+
+Environment: `MIU_USE_HOLDER` names the task using the devices, `MIU_USE_OUT` is where screenshots
+go, `MIU_USE_BROKER` is described below.
+
+## Using it from a harness
+
+On its own, miu-use talks to the devices directly. A harness that runs several tasks can stand
+between: point `MIU_USE_BROKER` at a Unix socket that answers one JSON line per connection.
+
+```
+{ "op": "lease",   "device": "screen" | "phone", "holder": "task-1" }  ->  { "ok": true } | { "ok": false, "error": "...", "code": "busy" }
+{ "op": "release", "device": "...", "holder": "task-1" }               ->  { "ok": true }
+{ "op": "phone",   "holder": "task-1", "tool": "phone_tap", "args": {} } ->  { "ok": true, "data": {}, "images": ["<base64>"] }
+```
+
+With a broker, only one task acts on a device at a time, and the phone's address and token stay in
+the broker's process instead of the agent's shell.
+
+## Limits, said plainly
+
+- **It is not a security boundary.** The closed-app list and the password-field refusal protect
+  against mistakes and against text on a screen talking the agent into something.
+  They do not contain a hostile process that already runs as your user.
+- **It sees what the app tells the accessibility interface.** Games, canvases and some cross-platform
+  apps expose little; there the agent works from a screenshot and coordinates, which is slower and
+  less sure.
+- **Background input is best effort.** Elements that can be pressed through accessibility need no
+  focus at all. Everything else needs the window in front, unless you opt into `"background"`.
+- **macOS and Android only.**
+
+## Tests
+
+```bash
+npm test
+```
