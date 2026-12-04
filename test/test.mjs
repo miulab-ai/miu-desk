@@ -144,6 +144,9 @@ ok("setting a password field's value is refused too", r.code === 1 && r.out.incl
 r = await script(`const tab = await use.tab()\nawait tab.wait('text=Nowhere', { timeout: 300 })`);
 ok("a tab's wait reports what did not appear", r.code === 1 && r.out.includes("did not appear"), r.out);
 
+r = await script(`const tab = await use.tab()\nconst f = await tab.download("@5")\nconsole.log("FILE", f)`);
+ok("download clicks, saves the file where screenshots go and says where", r.code === 0 && /> download @5 button "Search" — saved .*report\.pdf \(9 bytes\)/.test(r.out) && fs.existsSync(join(HOME, "run", "shots", "report.pdf")) && ego().calls.some((c) => c[0] === "click" && c[1] === "@5"), r.out);
+
 r = await script(`const tab = await use.tab()\nawait tab.handOff("log in")`);
 const handed = r.out;
 r = await script(`const tab = await use.tab()\nawait tab.click("@4")`);

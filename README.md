@@ -59,7 +59,7 @@ test/              tests against a pretend helper, a pretend broker and a preten
 |---|---|---|
 | Mac apps | **Miu Desk**, in this repository: macOS accessibility + synthetic input, public APIs only | new; tests run against a stand-in, plus manual runs on TextEdit. Not yet tried: drag, background input, Electron apps |
 | Android phone | [Miu Bridge](https://github.com/miulab-ai/miu-bridge), a separate project | adapter written against its SDK |
-| Browser tabs | ego lite, a separate product: a Chromium built for agents, driven through its `ego-browser` command | adapter run by hand against ego lite 0.6.4 (navigation, selectors, typing, dialogs, new tabs, hand-off); downloads not covered |
+| Browser tabs | ego lite, a separate product: a Chromium built for agents, driven through its `ego-browser` command | adapter run by hand against ego lite 0.6.4 (navigation, selectors, typing, dialogs, new tabs, downloads, hand-off) |
 
 ## Install
 

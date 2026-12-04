@@ -34,6 +34,7 @@ const page = {
   fill: async (sel, value) => { state.user = value; call("fill", sel, value); },
   hover: async (sel) => call("hover", sel),
   evaluate: async (code) => { if (/activeElement/.test(code)) return state.focus === "@2"; call("evaluate", code); return "evaluated"; },
+  waitForEvent: (name) => (state.armed = name, Promise.resolve({ suggestedFilename: () => "report.pdf", saveAs: async (file) => { fs.writeFileSync(file, "pdf-bytes"); call("saveAs", file); } })),
   waitForSelector: async (sel, opts) => { call("wait", sel, opts); if (/Nowhere/.test(sel)) throw new Error(`page.waitForSelector timed out after ${opts.timeout}ms: ${sel}`); },
   keyboard: { type: async (text) => { state.user += text; call("type", text); }, press: async (chord) => call("press", chord) },
   mouse: { click: async (x, y) => { call("mouse.click", x, y); return {}; }, move: async (x, y) => call("mouse.move", x, y), wheel: async (dx, dy) => call("wheel", dx, dy), down: async () => {}, up: async () => {} },

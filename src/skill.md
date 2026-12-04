@@ -73,7 +73,10 @@ Mac only: `menu("File > Export…")` presses a menu-bar item and `menu("File")` 
 
 Tab only: `goto(url)`, `back()`, `reload()`; `eval("document.title")` runs JavaScript in the page
 and prints its result; `text()` prints the page's visible text; `snapshot({ page: true })` reads the
-whole document instead of what is in view; `upload(target, ["/abs/path"])`; `dialog("accept")` or
+whole document instead of what is in view; `upload(target, ["/abs/path"])`;
+`download(target)` clicks what starts a download, saves the file and prints its path, and
+`download("https://…")` fetches a URL with the page's cookies (same site as the page, or one that
+allows it); `{ to: "/abs/dir or file" }`; `dialog("accept")` or
 `dialog("dismiss")` answers a JavaScript dialog; `tabs()`; `close()`; `drag(target, target)`.
 
 Phone only: `launch(package)`, `open(url)`, `script(js)` (several steps on the phone in one request),
@@ -100,7 +103,6 @@ Phone only: `launch(package)`, `open(url)`, `script(js)` (several steps on the p
 - A snapshot shows what is in view; a line at its end says when there is more below.
 - After `handOff()` the task's tabs are the owner's until `takeBack()`; the owner can also take
   them over in the browser.
-- Downloads are not covered.
 
 ## What is refused
 

@@ -699,6 +699,33 @@ class Tab {
     const { sel, what } = await this.#sel(target);
     return this.#act("upload", `${[paths].flat().join(", ")} to ${what}`, `await page.setInputFiles(A.sel, A.paths);`, { sel, paths: [paths].flat() });
   }
+  /** Click something that starts a download and save the file; or, given a URL, fetch it with the page's cookies. { to: "/abs/dir or file" } (default: where screenshots go), { timeout: ms }. Returns the saved path. */
+  async download(target, { to, timeout = 60_000 } = {}) {
+    const url = typeof target === "string" && /^https?:\/\//.test(target) ? target : null;
+    const t = url ? null : await this.#sel(target);
+    fs.mkdirSync(OUT, { recursive: true });
+    const res = await this.#run(`const fs = await import("node:fs"); const path = await import("node:path");
+      const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
+      const dest = (name) => (!A.to ? path.join(A.out, name) : isDir(A.to) || A.to.endsWith("/") ? path.join(A.to, name) : A.to);
+      let file;
+      if (A.url) {
+        file = dest(decodeURIComponent(new URL(A.url).pathname.split("/").pop()) || "download");
+        const r = await page.fetch(A.url, { saveAs: file, timeout: A.timeout });
+        if (!r.ok) throw new Error("the server answered " + r.status + " " + (r.statusText || ""));
+      } else {
+        const wait = page.waitForEvent("download", { timeout: A.timeout });
+        wait.catch(() => {});
+        await page.click(A.sel);
+        let d;
+        try { d = await wait; } catch { throw Object.assign(new Error("the click was made and nothing was downloaded within " + A.timeout + " ms"), { code: "no_download" }); }
+        file = dest(d.suggestedFilename() || "download");
+        await d.saveAs(file);
+      }
+      return { file, bytes: fs.statSync(file).size };`, { sel: t?.sel, url, to, out: OUT, timeout }, timeout + 30_000);
+    touched.add(this);
+    emit(`> download ${url || t.what} — saved ${res.file} (${res.bytes} bytes)`);
+    return res.file;
+  }
   /** Answer a JavaScript dialog the page is showing: dialog("accept", "text for a prompt") or dialog("dismiss"). */
   async dialog(answer = "accept", text) {
     if (answer !== "accept" && answer !== "dismiss") throw new UseError('dialog takes "accept" or "dismiss"', "bad_request");
