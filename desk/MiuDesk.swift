@@ -142,9 +142,23 @@ func axActions(_ e: AXUIElement) -> [String] {
 
 func axChildren(_ e: AXUIElement) -> [AXUIElement] { (attr(e, "AXChildren") as? [AXUIElement]) ?? [] }
 
+// Chromium-based apps (Electron, Feishu, Chrome itself) build the accessibility tree of their web
+// content only once a client asks for it; until then a window ends at an empty web view. Setting
+// AXManualAccessibility is how a client asks. Apps that do not know the attribute ignore it.
+var askedForTree = Set<pid_t>()
+
 func axApp(_ pid: pid_t) -> AXUIElement {
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 1.5)
+    if askedForTree.insert(pid).inserted {
+        // Feishu answers both calls with an error and builds the tree all the same, so the
+        // results are not a signal. The second attribute is the one VoiceOver sets; older
+        // Chromium builds listen only for it.
+        if AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue) != .success {
+            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        }
+        usleep(800_000)   // the app builds the tree after the request
+    }
     return app
 }
 
@@ -621,7 +635,8 @@ func openApp(_ req: [String: Any]) throws -> [String: Any] {
         _ = run("/usr/bin/open", ((req["background"] as? Bool) == true ? ["-g"] : []) + target)
         launched = true
     }
-    for _ in 0..<(launched ? 32 : 0) {
+    // A cold start can take well over ten seconds to show its first window.
+    for _ in 0..<(launched ? 100 : 0) {
         if !wins.isEmpty { break }
         usleep(250_000)
         wins = mine()
