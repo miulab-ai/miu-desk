@@ -450,28 +450,32 @@ private let windowImage: WindowImageFn? = {
     return unsafeBitCast(sym, to: WindowImageFn.self)
 }()
 
-func captureDirect(_ w: Win, _ path: String, _ fw: Int, _ fh: Int) -> Bool {
-    guard let fn = windowImage, fw > 0, fh > 0 else { return false }
+/// `native`: keep the screen's own pixels (twice the points on a Retina screen), for a person to look at.
+/// Otherwise one pixel per point, so a point in the picture is a point on the screen.
+func captureDirect(_ w: Win, _ path: String, _ pw: Int, _ ph: Int, native: Bool) -> Bool {
+    guard let fn = windowImage, pw > 0, ph > 0 else { return false }
     let shot = w.id == 0
         ? fn(CGDisplayBounds(CGMainDisplayID()), CGWindowListOption.optionOnScreenOnly.rawValue, kCGNullWindowID, 0)
         : fn(CGRect.null, CGWindowListOption.optionIncludingWindow.rawValue, UInt32(w.id), CGWindowImageOption.boundsIgnoreFraming.rawValue)
     guard let image = shot?.takeRetainedValue(), image.width > 1 else { return false }
+    let fw = native ? image.width : pw, fh = native ? image.height : ph
     guard let ctx = CGContext(data: nil, width: fw, height: fh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
     ctx.interpolationQuality = .medium
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: fw, height: fh))
     guard let small = ctx.makeImage(),
           let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.jpeg" as CFString, 1, nil) else { return false }
-    CGImageDestinationAddImage(dest, small, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+    CGImageDestinationAddImage(dest, small, [kCGImageDestinationLossyCompressionQuality: native ? 0.6 : 0.7] as CFDictionary)
     return CGImageDestinationFinalize(dest)
 }
 
-func capture(_ w: Win, _ path: String) throws -> (Int, Int) {
+func capture(_ w: Win, _ path: String, native: Bool = false) throws -> (Int, Int) {
     try needScreen()
     let f = frame(of: w)
-    if captureDirect(w, path, f.w, f.h) { return (f.w, f.h) }
+    if captureDirect(w, path, f.w, f.h, native: native) { return (f.w, f.h) }
     let args = w.id == 0 ? ["-x", "-m", "-t", "jpg", path] : ["-x", "-o", "-l", String(w.id), "-t", "jpg", path]
     let (rc, out) = run("/usr/sbin/screencapture", args)
     guard rc == 0, FileManager.default.fileExists(atPath: path) else { throw Fail(message: "screencapture failed: \(out)") }
+    if native { return (f.w, f.h) }
     let (rc2, out2) = run("/usr/bin/sips", ["-z", String(f.h), String(f.w), "-s", "formatOptions", "70", path])
     guard rc2 == 0 else { throw Fail(message: "resize failed: \(out2)") }
     return (f.w, f.h)
@@ -502,7 +506,7 @@ func state(_ req: [String: Any]) throws -> [String: Any] {
     }
     if let path = req["shot"] as? String {
         guard path.hasPrefix("/") else { throw Fail(message: "shot needs an absolute path") }
-        do { _ = try capture(w, path); reply["shot"] = path } catch let e as Fail { reply["shotError"] = e.message }
+        do { _ = try capture(w, path, native: (req["native"] as? Bool) ?? false); reply["shot"] = path } catch let e as Fail { reply["shotError"] = e.message }
     }
     return reply
 }

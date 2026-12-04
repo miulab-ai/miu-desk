@@ -131,7 +131,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     key: (e) => tab(`await page.keyboard.press(A.chord);`, { chord: chord(e.combo) }),
   } : {
     type: "image/jpeg",
-    look: () => desk({ cmd: "state", text: false, shot }),
+    look: () => desk({ cmd: "state", text: false, shot, native: true }),   // the screen's own pixels; clicks stay in points
     click: (e) => desk({ cmd: "click", x: e.x, y: e.y, ...(e.right ? { button: "right" } : {}), ...(e.count > 1 ? { count: 2 } : {}) }),
     drag: (e) => desk({ cmd: "drag", x: e.x, y: e.y, x2: e.x2, y2: e.y2 }),
     scroll: (e) => desk({ cmd: "scroll", x: e.x, y: e.y, dx: e.dx, dy: e.dy }),
