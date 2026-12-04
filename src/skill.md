@@ -73,7 +73,8 @@ Mac only: `menu("File > Export…")` presses a menu-bar item and `menu("File")` 
 is accepted where an app offers it and is not listed); `windows()`.
 
 Tab only: `goto(url)`, `back()`, `reload()`; `eval("document.title")` runs JavaScript in the page
-and prints its result; `text()` prints the page's visible text; `snapshot({ page: true })` reads the
+and prints its result, and the page is not printed after it; `use.tab({ quiet: true })` binds the
+tab without printing the page; `text()` prints the page's visible text; `snapshot({ page: true })` reads the
 whole document instead of what is in view; `upload(target, ["/abs/path"])`;
 `download(target)` clicks what starts a download, saves the file and prints its path, and
 `download("https://…")` fetches a URL with the page's cookies (same site as the page, or one that

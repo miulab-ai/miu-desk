@@ -686,8 +686,9 @@ class Tab {
   async reload() { return this.#act("reload", "", `await page.reload();`); }
   /** Run JavaScript in the page and get its JSON-serializable result: tab.eval("document.title"). */
   async eval(code) {
+    // What the script asked for is the value. The page is not printed after it: a script that reads
+    // a list out of a long page would otherwise bury its own answer under the page.
     const value = await this.#run(`return await page.evaluate(A.code);`, { code: String(code) });
-    touched.add(this);
     emit(typeof value === "string" ? value : JSON.stringify(value, null, 2));
     return value;
   }
@@ -792,13 +793,14 @@ export const use = {
     else await phone.snapshot();
     return phone;
   },
-  /** A browser tab of this task. With a URL it is loaded there; without, the task's current tab is bound as it is. { new: true } opens another tab, { page: "p2" } binds that one. Prints the page. */
+  /** A browser tab of this task. With a URL it is loaded there; without, the task's current tab is bound as it is. { new: true } opens another tab, { page: "p2" } binds that one. Prints the page, unless { quiet: true }. */
   async tab(url, opts = {}) {
     if (url && typeof url === "object") { opts = url; url = undefined; }
     const tab = await tabSpace({ page: opts.page, fresh: opts.new === true });
     if (tab.withOwner) { emit(`tab · ${tab.label} · ${WITH_OWNER}`); return tab; }
     if (url) await tab.goto(url);
-    await tab.snapshot();
+    if (opts.quiet !== true) await tab.snapshot();
+    else if (url) touched.delete(tab);
     return tab;
   },
   /** Running Mac apps and their windows. */
