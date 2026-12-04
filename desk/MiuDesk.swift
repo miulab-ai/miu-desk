@@ -409,17 +409,25 @@ func status() -> [String: Any] {
             "display": "\(Int(d.width))×\(Int(d.height)) points", "pid": Int(getpid())]
 }
 
+// NSWorkspace refreshes its list of running apps from the main run loop, and this process
+// spends its life blocked in accept(). Without a turn of the run loop the list stays as it was
+// when the helper started: an app that was quit and opened again keeps its old process id.
+func runningApps() -> [NSRunningApplication] {
+    RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.03))
+    return NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+}
+
 func apps() -> [String: Any] {
     let wins = windows()
     var lines: [String] = []
-    for app in NSWorkspace.shared.runningApplications where app.activationPolicy == .regular {
+    for app in runningApps() where app.activationPolicy == .regular {
         let name = app.localizedName ?? "?"
         lines.append("\(name)  (\(app.bundleIdentifier ?? "no bundle id"))\(app.isActive ? "  frontmost" : "")")
         for w in wins where w.pid == app.processIdentifier {
             lines.append("  window \(w.id)  \(Int(w.bounds.width))×\(Int(w.bounds.height))  \(w.title.isEmpty ? "(untitled)" : clip(w.title, 70))")
         }
     }
-    let regular = Set(NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }.map { $0.processIdentifier })
+    let regular = Set(runningApps().filter { $0.activationPolicy == .regular }.map { $0.processIdentifier })
     let others = wins.filter { !regular.contains($0.pid) }
     if !others.isEmpty {
         lines.append("other windows (system dialogs, helpers):")
@@ -605,7 +613,7 @@ func action(_ req: [String: Any]) throws -> [String: Any] {
 }
 
 func runningApp(_ name: String) -> NSRunningApplication? {
-    let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited }
+    let apps = runningApps().filter { $0.activationPolicy != .prohibited }
     let file = { (a: NSRunningApplication) in a.bundleURL?.deletingPathExtension().lastPathComponent ?? "" }
     return apps.first { $0.bundleIdentifier?.caseInsensitiveCompare(name) == .orderedSame || $0.bundleURL?.path == name }
         ?? apps.first { $0.localizedName?.caseInsensitiveCompare(name) == .orderedSame || file($0).caseInsensitiveCompare(name) == .orderedSame }
