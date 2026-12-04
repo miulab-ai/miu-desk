@@ -1,5 +1,5 @@
-// Tests of the script layer against a pretend Mac helper and a pretend broker: no real app
-// is touched and no grant is needed. The Swift helper itself is only exercised on a real Mac.
+// Tests of the script layer against a pretend Mac helper, a pretend broker and a pretend
+// browser: no real app is touched and no grant is needed. The Swift helper itself is only exercised on a real Mac.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -12,7 +12,9 @@ const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const HOME = mkdtempSync(join(tmpdir(), "miu-use-test-"));
 fs.mkdirSync(join(HOME, "run"), { recursive: true });
 const BROKER = join(HOME, "run", "broker.sock");
-const env = { ...process.env, MIU_USE_HOME: HOME, MIU_USE_BROKER: BROKER, MIU_USE_HOLDER: "t-test" };
+const EGO_STATE = join(HOME, "fake-ego.json");
+const env = { ...process.env, MIU_USE_HOME: HOME, MIU_USE_BROKER: BROKER, MIU_USE_HOLDER: "t-test", MIU_USE_EGO: join(REPO, "test", "fake-ego.mjs"), FAKE_EGO_STATE: EGO_STATE };
+const ego = () => JSON.parse(fs.readFileSync(EGO_STATE, "utf8"));
 
 let passed = 0, failed = 0;
 const ok = (name, cond, extra = "") => { (cond ? passed++ : failed++); console.log(`${cond ? "ok  " : "FAIL"} ${name}${cond ? "" : `\n     ${extra}`}`); };
@@ -73,8 +75,8 @@ const brokerServer = await serve(BROKER, (req) => {
 });
 
 // Asynchronous on purpose: the pretend servers live in this process and must keep answering.
-const cli = (args, input = "") => new Promise((resolve) => {
-  const child = spawn(process.execPath, [join(REPO, "src", "cli.mjs"), ...args], { env });
+const cli = (args, input = "", extra = {}) => new Promise((resolve) => {
+  const child = spawn(process.execPath, [join(REPO, "src", "cli.mjs"), ...args], { env: { ...env, ...extra } });
   let out = "";
   child.stdout.on("data", (d) => (out += d));
   child.stderr.on("data", (d) => (out += d));
@@ -120,11 +122,40 @@ r = await script(`const p = await use.phone("com.example.chat")\nawait p.type("�
 ok("the phone speaks the same verbs, through the broker", r.code === 0 && broker.phone.map((c) => c.tool).join() === "phone_launch,phone_type,phone_tap,phone_swipe", JSON.stringify(broker.phone));
 ok("phone refs are shown as @e5 and sent back as e5; scroll down swipes up", r.out.includes('@e2 button "Send"') && broker.phone[1].args.ref === "e1" && broker.phone[2].args.ref === "text=Send" && broker.phone[3].args.direction === "up", r.out);
 
-r = await script(`await use.tab("https://example.com")`);
-ok("browser tabs are declined with a pointer elsewhere", r.code === 1 && r.out.includes("browser tool"), r.out);
+// ---- browser tabs ---------------------------------------------------------------------
+r = await script(`const tab = await use.tab("https://shop.test/")`);
+ok("binding a tab opens the task's space, loads the URL and prints the page with refs", r.code === 0 && ego().calls.some((c) => c[0] === "taskSpace" && c[1] === "miu-use t-test") && r.out.includes("> goto https://shop.test/") && r.out.includes('tab · p1 · "Shop" · https://shop.test/ · 1200×800') && r.out.includes('@1 textbox "User"') && r.out.includes("@3 anchor (https://shop.test/cart)"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.click('role=button[name=Search] >> nth=0')`);
+ok("a tab's second look is a diff, and so is the state after an action", /\(no change since your last snapshot\)/.test(r.out.split("> click")[0]) && r.out.includes('> click @4 button "Search"') && /1 change since your last snapshot[^\n]*\n\+ @10 anchor "Result 1"/.test(r.out), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.click('role=button[name=Search]')`);
+ok("an ambiguous role selector on a page is refused with the candidates", r.code === 1 && r.out.includes("matches 2 elements") && r.out.includes("@4 button") && r.out.includes("@5 button"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.click('role=link[name="Open cart"]')\nawait tab.type("alice", { into: "@1" })\nawait tab.key("cmd+a")\nawait tab.scroll("down")\nawait tab.click('text=row 3')`);
+ok("an element is found by the text inside it; keys and scroll are translated; other selectors pass through", r.code === 0 && ego().calls.some((c) => c[0] === "click" && c[1] === "@3") && r.out.includes('a new tab opened: p2') && ego().calls.some((c) => c[0] === "press" && c[1] === "Meta+a") && ego().calls.some((c) => c[0] === "wheel" && c[2] === 600) && ego().calls.some((c) => c[0] === "click" && c[1] === "text=row 3"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.type("hunter2", { into: "@2" })\nconsole.log("not reached")`);
+ok("typing into a password field on a page is refused", r.code === 1 && r.out.includes("password field") && !r.out.includes("not reached") && !ego().calls.some((c) => c[0] === "type" && c[1] === "hunter2"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.setValue("@2", "x")`);
+ok("setting a password field's value is refused too", r.code === 1 && r.out.includes("password field") && !ego().calls.some((c) => c[0] === "fill"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.wait('text=Nowhere', { timeout: 300 })`);
+ok("a tab's wait reports what did not appear", r.code === 1 && r.out.includes("did not appear"), r.out);
+
+r = await script(`const tab = await use.tab()\nawait tab.handOff("log in")`);
+const handed = r.out;
+r = await script(`const tab = await use.tab()\nawait tab.click("@4")`);
+ok("after a hand-off the tab is bound without being read, and acting on it is refused", handed.includes("handed off") && r.code === 1 && r.out.includes("with the owner") && r.out.includes("takeBack()"), handed + r.out);
+r = await script(`const tab = await use.tab()\nawait tab.takeBack()`);
+ok("takeBack resumes the tabs and prints the page", r.code === 0 && ego().calls.some((c) => c[0] === "takeOver") && r.out.includes('@1 textbox "User"'), r.out);
 
 r = await script(`await use.finish()`);
-ok("finish releases the devices and forgets the diffs", r.code === 0 && broker.released.includes("screen") && broker.released.includes("phone") && !fs.existsSync(join(HOME, "run", "use-t-test.json")), r.out);
+ok("finish releases the devices, closes the task's tabs and forgets the diffs", r.code === 0 && broker.released.includes("screen") && broker.released.includes("phone") && ego().calls.some((c) => c[0] === "finish") && ego().spaces.length === 0 && !fs.existsSync(join(HOME, "run", "use-t-test.json")), r.out);
+
+r = await cli(["nodejs"], `await use.tab("https://shop.test/")`, { MIU_USE_EGO: join(HOME, "no-such-ego") });
+ok("without ego lite, a tab says what is missing", r.code === 1 && r.out.includes("ego lite") && r.out.includes("MIU_USE_EGO"), r.out);
 
 const skill = (await cli(["skill"])).out;
 ok("skill prints the guide", skill.includes("# miu-use") && skill.includes("What is refused"));

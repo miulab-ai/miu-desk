@@ -1,6 +1,6 @@
 # miu-use
 
-Operate apps on this Mac and on the owner's Android phone. You write a short JavaScript script; it runs
+Operate apps on this Mac, the owner's Android phone and browser tabs. You write a short JavaScript script; it runs
 against one object, `use`, and prints what the screen shows as text.
 
 ```bash
@@ -16,22 +16,26 @@ at the top of each (`use.app(...)` is cheap). The apps themselves stay as you le
 
 ## What a script prints
 
-- Binding a target (`use.app(name)`, `use.phone(package)`) prints its screen: one line per element,
-  each starting with a ref.
+- Binding a target (`use.app(name)`, `use.phone(package)`, `use.tab(url)`) prints its screen: one
+  line per element. On the Mac and the phone every line starts with a ref; on a web page the
+  elements that can be acted on do.
 - Every action prints a receipt: `> click @12 button "Save" — accessibility press`.
 - When the script ends, the screen after its last action is printed.
-- A Mac window that was printed before comes back as a diff: `+` new, `~` changed, `-` gone, or
+- A Mac window or a web page that was printed before comes back as a diff: `+` new, `~` changed, `-` gone, or
   `(no change since your last snapshot)`. `snapshot({ full: true })` prints all of it.
 - Reading waits for the screen to settle.
 
 ## Targets
 
-| | Mac app | Phone |
-|---|---|---|
-| bind | `use.app("Notes")`, by name, bundle id or path; `{ window: id or "title" }` for another window | `use.phone("com.tencent.mm")`, or `use.phone()` for what is in front |
-| list | `use.apps()` | `use.phoneApps("word")` |
+| | Mac app | Phone | Browser tab |
+|---|---|---|---|
+| bind | `use.app("Notes")`, by name, bundle id or path; `{ window: id or "title" }` for another window | `use.phone("com.tencent.mm")`, or `use.phone()` for what is in front | `use.tab("https://…")` loads a URL; `use.tab()` binds the task's current tab as it is; `{ new: true }` opens another tab; `{ page: "p2" }` binds that one |
+| list | `use.apps()` | `use.phoneApps("word")` | `tab.tabs()` |
 
-`use.status()` says which devices are reachable. Browser tabs are not covered.
+`use.status()` says which devices are reachable.
+
+Tabs live in the owner's browser (ego lite), signed in to what the owner is signed in to. A task's
+tabs are kept in a group of their own, apart from the owner's.
 
 ## Naming an element
 
@@ -41,32 +45,41 @@ at the top of each (`use.app(...)` is cheap). The apps themselves stay as you le
   `menuitem`, `link`, …
 - add `' >> nth=1'` when several match (the error lists them with their refs).
 - `[x, y]`: a point in the screenshot, for what the element list does not show.
+- On a web page also a CSS selector (`'#login button'`) or `'xpath=…'`. There, `role=` matches an
+  element's own name or, when it has none, the text inside it.
 
-On the Mac a ref stays valid for as long as its element exists. On the phone refs belong to the latest
-screen only.
+On the Mac and on a web page a ref stays valid for as long as its element exists. On the phone refs
+belong to the latest screen only.
 
-## Actions (both kinds of target)
+## Actions (every kind of target)
 
 ```js
-await t.snapshot()                    // the screen as text; { full: true } the whole tree; { shot: true } adds a picture
+await t.snapshot()                    // the screen as text; { full: true } all of it, not a diff; { shot: true } adds a picture
 await t.screenshot()                  // a picture only, saved to a file; look at it with your image tool
-await t.click(target)                 // Mac: { right: true }, { count: 2 }   phone: { long: true }
+await t.click(target)                 // Mac, tab: { right: true }, { count: 2 }   phone: { long: true }
 await t.type("text", { into: target })  // without `into`: at the keyboard focus
-await t.key("return")                 // Mac: "cmd+s", "escape", "down", { count: 3 }   phone: "back", "enter", "home"
-await t.scroll("down")                // shows what is further down; Mac: { at: target, amount: 10 }
+await t.key("return")                 // Mac, tab: "cmd+s", "escape", "down", { count: 3 }   phone: "back", "enter", "home"
+await t.scroll("down")                // shows what is further down; Mac, tab: { at: target, amount: 10 }
 await t.drag([x1, y1], [x2, y2])
 await t.wait(target)                  // until it appears; { gone: true } until it goes; { timeout: ms }
 await t.find(target)                  // the matching lines, without acting
 await t.handOff("why")                // give this step to the owner; then takeBack()
 ```
 
-Mac only: `setValue(target, "text")` replaces a field's content without the keyboard; `menu("File > Export…")` presses a menu-bar item and `menu("File")` lists
-one; `action(target, "ShowMenu")` runs an action an element lists in `[brackets]`; `windows()`.
+Mac and tab: `setValue(target, "text")` replaces a field's content.
+
+Mac only: `menu("File > Export…")` presses a menu-bar item and `menu("File")` lists one;
+`action(target, "ShowMenu")` runs an action an element lists in `[brackets]`; `windows()`.
+
+Tab only: `goto(url)`, `back()`, `reload()`; `eval("document.title")` runs JavaScript in the page
+and prints its result; `text()` prints the page's visible text; `snapshot({ page: true })` reads the
+whole document instead of what is in view; `upload(target, ["/abs/path"])`; `dialog("accept")` or
+`dialog("dismiss")` answers a JavaScript dialog; `tabs()`; `close()`; `drag(target, target)`.
 
 Phone only: `launch(package)`, `open(url)`, `script(js)` (several steps on the phone in one request),
 `notes(name)` (what agents have learned about an app on this phone).
 
-`use.finish()` releases the devices for other tasks.
+`use.finish()` releases the devices for other tasks and closes the task's tabs.
 
 ## How the Mac is operated
 
@@ -80,10 +93,19 @@ Phone only: `launch(package)`, `open(url)`, `script(js)` (several steps on the p
 - Some windows expose few or no elements (games, canvases, some cross-platform apps);
   `screenshot()` and `[x, y]` work there.
 
+## How a browser tab is operated
+
+- Clicks, keys and scrolling are real input events in the browser. A receipt that a click opened a
+  new tab names it (`p2`); one that the page shows a dialog quotes it.
+- A snapshot shows what is in view; a line at its end says when there is more below.
+- After `handOff()` the task's tabs are the owner's until `takeBack()`; the owner can also take
+  them over in the browser.
+- Downloads are not covered.
+
 ## What is refused
 
 - Typing or setting a value in a password field. `handOff(reason)` puts the window (on the phone: the
-  app) in front of the owner; `takeBack()` resumes.
+  app; in the browser: the task's tabs) in front of the owner; `takeBack()` resumes.
 - Apps the owner has not opened to agents: by default terminals, password managers, Keychain Access
   and System Settings.
 - A device another task is using: the error says who has it.

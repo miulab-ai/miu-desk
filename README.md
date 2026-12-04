@@ -1,7 +1,7 @@
 # miu-use
 
-One command that lets any agent with a shell operate **the apps on a Mac** and **an Android phone**
-with the same short scripts.
+One command that lets any agent with a shell operate **the apps on a Mac**, **an Android phone**
+and **browser tabs** with the same short scripts.
 
 ```bash
 miu-use skill            # the guide, written for the agent; it reads this once
@@ -12,6 +12,9 @@ await notes.type("buy milk")
 
 const chat = await use.phone("com.example.chat")   // the phone: same verbs, same selectors
 await chat.click('text=Send')
+
+const tab = await use.tab("https://example.com")   // a browser tab: same again
+await tab.click('role=link[name="Learn more"]')
 EOF
 ```
 
@@ -49,14 +52,14 @@ src/skill.md       the guide `miu-use skill` prints
 desk/MiuDesk.swift the Mac helper: the one process that holds the two macOS grants
 desk/install.sh    builds, signs and starts it (no sudo)
 vendor/            the Miu Bridge SDK (the phone side)
-test/              tests against a pretend helper and a pretend broker
+test/              tests against a pretend helper, a pretend broker and a pretend browser
 ```
 
 | Device | Backend | State |
 |---|---|---|
 | Mac apps | **Miu Desk**, in this repository: macOS accessibility + synthetic input, public APIs only | new; tests run against a stand-in, plus manual runs on TextEdit. Not yet tried: drag, background input, Electron apps |
 | Android phone | [Miu Bridge](https://github.com/miulab-ai/miu-bridge), a separate project | adapter written against its SDK |
-| Browser tabs | none yet | use your browser tool; an adapter is planned |
+| Browser tabs | ego lite, a separate product: a Chromium built for agents, driven through its `ego-browser` command | adapter run by hand against ego lite 0.6.4 (navigation, selectors, typing, dialogs, new tabs, hand-off); downloads not covered |
 
 ## Install
 
@@ -73,6 +76,9 @@ and under **Screen & System Audio Recording**. `miu-use status` shows whether bo
 
 `install.sh` signs the helper with a self-signed identity kept in its own keychain, so rebuilding it
 does not lose the grants.
+
+For browser tabs, install ego lite so that `ego-browser` is on PATH (or set `MIU_USE_EGO` to it).
+Without it, `use.tab()` says so and the other two devices work as before.
 
 For the phone, install Miu Bridge on it, tap "连接一个 agent", and set `MIU_BRIDGE_URL` and
 `MIU_BRIDGE_TOKEN`.
@@ -119,6 +125,9 @@ the broker's process instead of the agent's shell.
   less sure.
 - **Background input is best effort.** Elements that can be pressed through accessibility need no
   focus at all. Everything else needs the window in front, unless you opt into `"background"`.
+- **The browser is one specific browser.** Tabs go through ego lite, which is not part of this
+  project and not open source; stock Chrome is not driven. Password fields inside a cross-origin
+  frame are not recognised as such.
 - **macOS and Android only.**
 
 ## Tests
