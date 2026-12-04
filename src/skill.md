@@ -102,8 +102,15 @@ Phone only: `launch(package)`, `open(url)`, `script(js)` (several steps on the p
 - Clicks, keys and scrolling are real input events in the browser. A receipt that a click opened a
   new tab names it (`p2`); one that the page shows a dialog quotes it.
 - A snapshot shows what is in view; a line at its end says when there is more below.
-- After `handOff()` the task's tabs are the owner's until `takeBack()`; the owner can also take
-  them over in the browser.
+- The owner can also take a task's tabs over in the browser itself; `takeBack()` resumes them.
+
+## Handing a step to the owner
+
+`handOff(reason)` gives the target to the owner; nothing acts on it until `takeBack()`.
+Where the owner has set up hand-off links, `handOff` also prints a link: opened in any browser, it
+shows that window (or that web page) and passes the owner's clicks and typing on to it. The link
+works in one browser, for 15 minutes or until `takeBack()`. `takeBack()` says whether the owner
+pressed "done" on that page. What the owner types there is not shown to you.
 
 ## What is refused
 

@@ -15,37 +15,18 @@
 // it so the phone's token never reaches the agent's shell.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
 
-export const HOME = process.env.MIU_USE_HOME || join(homedir(), ".miu-use");
-const RUN = join(HOME, "run");
-const DESK_SOCK = process.env.MIU_USE_DESK_SOCK || join(RUN, "desk.sock");
+import { HOME, RUN, DESK_SOCK, HOLDER, OUT, EGO, chord, readJson, rpc } from "./base.mjs";
+import { startHandoff, stopHandoff } from "./handoff.mjs";
+export { HOME };
 const BROKER = process.env.MIU_USE_BROKER || "";
-const HOLDER = process.env.MIU_USE_HOLDER || process.env.MIU_TASK || "manual";
-const OUT = process.env.MIU_USE_OUT || join(RUN, "shots");
-const EGO = process.env.MIU_USE_EGO || "ego-browser";
 
 export class UseError extends Error {
   constructor(message, code = "failed") { super(message); this.code = code; }
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const readJson = (path, fallback) => { try { return JSON.parse(fs.readFileSync(path, "utf8")); } catch { return fallback; } };
-
-// One JSON line to a Unix socket, one JSON line back. Null when nothing listens there.
-function rpc(path, req, timeoutMs = 60_000) {
-  return new Promise((resolve) => {
-    const c = net.createConnection(path);
-    let buf = "", connected = false;
-    c.setTimeout(timeoutMs, () => { c.destroy(); resolve({ ok: false, error: `no answer within ${timeoutMs / 1000} s`, code: "timeout" }); });
-    c.on("connect", () => { connected = true; c.write(JSON.stringify(req) + "\n"); });
-    c.on("data", (d) => (buf += d));
-    c.on("end", () => { try { resolve(JSON.parse(buf)); } catch { resolve({ ok: false, error: "unreadable reply", code: "failed" }); } });
-    c.on("error", () => resolve(connected ? { ok: false, error: "connection lost", code: "failed" } : null));
-  });
-}
 
 // ---- session --------------------------------------------------------------------------
 // What every script of one holder shares: the last tree it was shown per window (for diffs).
@@ -305,15 +286,20 @@ class App {
 
   /** Put the window in front of the owner for a step only they can do (a password, a payment). */
   async handOff(reason = "") {
+    await this.#rebind();
     await desk({ cmd: "activate", window: this.windowId });
-    emit(`handed off: ${this.name} is in front on the Mac's screen${reason ? ` (${reason})` : ""}.\n${HANDOFF}`);
+    const link = await startHandoff({ window: this.windowId, app: this.name, reason });
+    emit(`handed off: ${this.name} is in front on the Mac's screen${reason ? ` (${reason})` : ""}.${link ? `\n${LINK(link)}` : ""}\n${HANDOFF}`);
   }
-  async takeBack() { return this.snapshot({ full: true }); }
+  async takeBack() { saidBack(await stopHandoff()); return this.snapshot({ full: true }); }
 }
 
 const HANDOFF = process.env.MIU_TASK
   ? "Now call request_human, say exactly what the owner has to do, and wait for the answer. Do not act on this target until then; afterwards call takeBack()."
   : "Tell the owner exactly what to do and wait until they say it is done. Do not act on this target until then; afterwards call takeBack().";
+
+const LINK = (link) => `link for the owner (their browser shows it and passes on their clicks and typing; one browser only, ${link.minutes} minutes): ${link.url}`;
+const saidBack = (h) => { if (h) emit(h.done ? "the owner pressed \"done\" on the hand-off page" : "the hand-off link is closed (the owner had not pressed \"done\")"); };
 
 let shotN = 0;
 function shotPath(kind, ext = "jpg") {
@@ -484,7 +470,6 @@ function tabLine(raw) {
   };
 }
 
-const KEYS = { cmd: "Meta", command: "Meta", meta: "Meta", ctrl: "Control", control: "Control", alt: "Alt", option: "Alt", opt: "Alt", shift: "Shift", return: "Enter", enter: "Enter", esc: "Escape", escape: "Escape", delete: "Backspace", backspace: "Backspace", up: "ArrowUp", down: "ArrowDown", left: "ArrowLeft", right: "ArrowRight", space: "Space", tab: "Tab", pageup: "PageUp", pagedown: "PageDown", home: "Home", end: "End" };
 const PAGE = `const task = await taskSpace(A.space); const page = task.page(A.label);
 const seen = (r) => ({ popups: (r?.popups || []).map((p) => p.label), dialog: r?.dialog ? (r.dialog.message ?? String(r.dialog)) : undefined });
 const secret = () => page.evaluate("(() => { let e = document.activeElement; while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement; return !!e && e.tagName === 'INPUT' && e.type === 'password'; })()");
@@ -503,7 +488,10 @@ class Tab {
   get seenKey() { return `tab:${this.space}:${this.label}`; }
   toString() { return `browser tab ${this.label}`; }
 
-  #run(body, args = {}, timeoutMs) { return ego(PAGE + body, { space: this.space, label: this.label, ...args }, timeoutMs); }
+  #run(body, args = {}, timeoutMs) {
+    if (memory.tab?.withOwner) throw new UseError(WITH_OWNER, "handed_off");
+    return ego(PAGE + body, { space: this.space, label: this.label, ...args }, timeoutMs);
+  }
 
   async #read({ page = false, shot } = {}) {
     const res = await this.#run(`const info = await page.info();
@@ -621,8 +609,7 @@ class Tab {
 
   /** A key or shortcut: "return", "escape", "cmd+a", "down". */
   async key(combo, { count = 1 } = {}) {
-    const chord = String(combo).split("+").map((k) => KEYS[k.trim().toLowerCase()] || k.trim()).join("+");
-    return this.#act("key", combo + (count > 1 ? ` ×${count}` : ""), `for (let i = 0; i < A.count; i++) await page.keyboard.press(A.chord);`, { chord, count });
+    return this.#act("key", combo + (count > 1 ? ` ×${count}` : ""), `for (let i = 0; i < A.count; i++) await page.keyboard.press(A.chord);`, { chord: chord(combo), count });
   }
 
   /** scroll("down") shows what is further down. { at: target or [x, y], amount: lines }. */
@@ -662,13 +649,26 @@ class Tab {
     return true;
   }
 
-  /** Give the task's tabs to the owner in the browser (a login, a verification, a payment). */
+  /** Give this tab to the owner (a login, a verification, a payment). With a relay configured they get a link that shows the tab in their own browser; without one, the tab is theirs in the browser on this Mac. */
   async handOff(reason = "") {
-    await this.#run(`await task.handOff();`);
     touched.delete(this);
+    const link = await startHandoff({ kind: "tab", space: this.space, label: this.label, app: "browser", reason });
+    if (link) {
+      memory.tab = { ...memory.tab, withOwner: true };
+      saveMemory();
+      emit(`handed off: the browser tab is the owner's now${reason ? ` (${reason})` : ""}.\n${LINK(link)}\n${HANDOFF}`);
+      return;
+    }
+    await this.#run(`await task.handOff();`);
     emit(`handed off: the browser tab is the owner's now${reason ? ` (${reason})` : ""}.\n${HANDOFF}`);
   }
   async takeBack() {
+    if (memory.tab?.withOwner) {
+      saidBack(await stopHandoff());
+      memory.tab = { space: this.space, label: this.label };
+      saveMemory();
+      return this.snapshot({ full: true });
+    }
     const label = await ego(`const task = await takeOverTaskSpace(A.space);
       const pages = await task.pages();
       if (pages.some((p) => p.label === A.label)) return A.label;
@@ -752,6 +752,7 @@ class Tab {
 
 // The holder's task space: the one remembered, else one of that name, else a new one.
 async function tabSpace({ page, fresh = false } = {}) {
+  if (memory.tab?.withOwner) { const t = new Tab(memory.tab.space, memory.tab.label); t.withOwner = true; return t; }
   const res = await ego(`const spaces = await listTaskSpaces();
     let e = A.id != null ? spaces.find((s) => s.id === A.id) : undefined;
     e ??= spaces.find((s) => s.name === A.name && s.createdBy === "agent");
@@ -824,6 +825,7 @@ export const use = {
     if (BROKER) for (const device of ["screen", "phone"]) await rpc(BROKER, { op: "release", device, holder: HOLDER });
     // The task's browser tabs are closed; tabs the owner opened among them are left alone.
     if (memory.tab) await ego(`const task = await taskSpace(A.space); await task.finish({ keep: [] });`, { space: memory.tab.space }).catch(() => {});
+    await stopHandoff();
     leased.clear();
     touched.clear();
     try { fs.rmSync(stateFile, { force: true }); } catch {}

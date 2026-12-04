@@ -52,6 +52,8 @@ src/skill.md       the guide `miu-use skill` prints
 desk/MiuDesk.swift the Mac helper: the one process that holds the two macOS grants
 desk/install.sh    builds, signs and starts it (no sudo)
 vendor/            the Miu Bridge SDK (the phone side)
+src/handoff.mjs    the hand-off host: shows one window or page to the owner through a relay
+relay/             the hand-off relay and the page the owner opens
 test/              tests against a pretend helper, a pretend broker and a pretend browser
 ```
 
@@ -114,6 +116,29 @@ between: point `MIU_USE_BROKER` at a Unix socket that answers one JSON line per 
 
 With a broker, only one task acts on a device at a time, and the phone's address and token stay in
 the broker's process instead of the agent's shell.
+
+## Hand-off links
+
+Some steps are the owner's: a password, a verification code, a payment. `handOff()` gives the
+window or the web page to them, and with a relay configured it prints a link the agent can send
+them. Opened on a phone or any browser, the link shows that one window (or that one page) and
+passes their taps and typing on to it; a "done" button gives it back.
+
+```json
+{ "handoff": { "relay": "https://relay.example.com" } }
+```
+
+- The Mac and the owner's browser both connect out to the relay (`relay/handoff-relay.mjs`: one
+  Node process, no packages, plain HTTP behind any reverse proxy that holds the certificate). The
+  Mac opens no port.
+- Pictures and input are sealed with a key that exists on the Mac and in the part of the link after
+  `#`, which browsers do not send to servers. The relay passes on what it cannot read.
+- A link is for one window, works in the first browser that opens it, and ends after 15 minutes, on
+  "done", or when the agent takes the window back.
+- What the owner types goes to the window as key events and is not logged or returned to the
+  agent. A password field does not refuse the owner.
+- Whoever has the whole link can operate that window until it ends. There is no second check yet.
+- It is a few pictures a second, not video: enough for signing in, a code, a slider.
 
 ## Limits, said plainly
 

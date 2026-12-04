@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>交接</title>
+<style>
+  :root { color-scheme: light dark; --bar: #f4f4f5; --line: #d4d4d8; --ink: #18181b; --dim: #71717a; --go: #16a34a; --on: #2563eb; }
+  @media (prefers-color-scheme: dark) { :root { --bar: #18181b; --line: #3f3f46; --ink: #f4f4f5; --dim: #a1a1aa; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 15px/1.4 -apple-system, "PingFang SC", system-ui, sans-serif; color: var(--ink); background: #000; }
+  body { display: flex; flex-direction: column; }
+  header, footer { background: var(--bar); padding: 8px 10px; display: flex; gap: 8px; align-items: center; flex: none; }
+  header { border-bottom: 1px solid var(--line); }
+  footer { border-top: 1px solid var(--line); flex-wrap: wrap; }
+  #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #what small { color: var(--dim); }
+  #stage { flex: 1; overflow: auto; background: #111; -webkit-overflow-scrolling: touch; }
+  #screen { display: block; width: 100%; height: auto; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  #stage.drag #screen { touch-action: none; cursor: grab; }
+  button { font: inherit; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
+  button.on { background: var(--on); border-color: var(--on); color: #fff; }
+  #done { background: var(--go); border-color: var(--go); color: #fff; font-weight: 600; }
+  #text { flex: 1; min-width: 120px; font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bar); font-size: 17px; }
+  #msg.show { display: flex; }
+</style>
+</head>
+<body>
+<header>
+  <div id="what">正在连接…</div>
+  <button id="zoom" title="放大或缩小画面">放大</button>
+  <button id="done">我弄好了</button>
+</header>
+<div id="stage"><img id="screen" alt="" draggable="false"></div>
+<footer>
+  <input id="text" placeholder="在这里打字，再点发送" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+  <button id="sendtext">发送</button>
+  <button data-key="return">回车</button>
+  <button data-key="delete">退格</button>
+  <button data-key="tab">Tab</button>
+  <button data-key="escape">Esc</button>
+  <button data-scroll="-6">上滚</button>
+  <button data-scroll="6">下滚</button>
+  <button id="dragmode" title="打开后，在画面上拖动会变成按住鼠标拖动（滑块验证码用）">拖拽</button>
+</footer>
+<div id="msg"></div>
+<script>
+(async () => {
+  const $ = (id) => document.getElementById(id);
+  const say = (text) => { $("msg").textContent = text; $("msg").classList.add("show"); };
+  const id = location.pathname.split("/")[2];
+  const k = new URLSearchParams(location.hash.slice(1)).get("k");
+  if (!k || !window.crypto || !crypto.subtle) return say(!k ? "这个链接不完整（缺少 # 后面的部分）。请让助理重新发一个。" : "这个浏览器打不开加密连接，请换一个浏览器再试。");
+  const raw = Uint8Array.from(atob(k.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
+  let guest = sessionStorage.getItem("guest");
+  if (!guest) { guest = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/[+/=]/g, "x"); sessionStorage.setItem("guest", guest); }
+  const base = `/h/${id}`;
+  let seq = 0, size = { w: 1, h: 1 }, over = false, last = null;
+
+  async function send(event) {
+    if (over) return;
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(event))));
+    const out = new Uint8Array(12 + sealed.length);
+    out.set(iv); out.set(sealed, 12);
+    await fetch(`${base}/event?c=${guest}`, { method: "POST", body: out }).catch(() => {});
+  }
+
+  const img = $("screen"), stage = $("stage");
+  async function frames() {
+    let failures = 0;
+    while (!over) {
+      let r;
+      try { r = await fetch(`${base}/frame?after=${seq}&c=${guest}`); } catch { if (++failures > 20) return say("连接断了。请回到聊天里让助理重新发链接。"); await new Promise((f) => setTimeout(f, 1000)); continue; }
+      failures = 0;
+      if (r.status === 204) continue;
+      if (r.status === 403) return say("这个链接已经在另一个浏览器里打开了。");
+      if (r.status === 404) return say("这个链接已经失效了。");
+      if (r.status === 410) { over = true; return say("交接结束了，可以关掉这个页面。"); }
+      if (!r.ok) { await new Promise((f) => setTimeout(f, 1000)); continue; }
+      seq = Number(r.headers.get("x-seq")) || seq + 1;
+      const buf = new Uint8Array(await r.arrayBuffer());
+      let plain;
+      try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
+      catch { return say("这个链接的密钥不对，打不开画面。请让助理重新发一个。"); }
+      const n = new DataView(plain.buffer).getUint32(0);
+      const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + n)));
+      if (head.closed) { over = true; return say(head.closed); }
+      size = { w: head.w, h: head.h };
+      $("what").innerHTML = "";
+      $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
+      const url = URL.createObjectURL(new Blob([plain.slice(4 + n)], { type: head.type || "image/jpeg" }));
+      const old = img.src;
+      img.src = url;
+      if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
+    }
+  }
+
+  // Where on the remote window a point on the picture is.
+  const at = (e) => { const r = img.getBoundingClientRect(); return [Math.round((e.clientX - r.left) / r.width * size.w), Math.round((e.clientY - r.top) / r.height * size.h)]; };
+  let down = null, dragMode = false;
+  img.addEventListener("pointerdown", (e) => { down = { p: at(e), x: e.clientX, y: e.clientY, t: Date.now(), right: e.button === 2 }; if (dragMode) img.setPointerCapture(e.pointerId); });
+  img.addEventListener("pointercancel", () => { down = null; });
+  img.addEventListener("pointerup", (e) => {
+    if (!down) return;
+    const p = at(e), moved = Math.hypot(e.clientX - down.x, e.clientY - down.y), held = Date.now() - down.t;
+    last = p;
+    if (moved > 10) { if (dragMode) send({ t: "drag", x: down.p[0], y: down.p[1], x2: p[0], y2: p[1] }); }
+    else send({ t: "click", x: p[0], y: p[1], right: down.right || held > 600 });
+    down = null;
+  });
+  img.addEventListener("contextmenu", (e) => e.preventDefault());
+  img.addEventListener("dblclick", (e) => { const p = at(e); send({ t: "click", x: p[0], y: p[1], count: 2 }); });
+  stage.addEventListener("wheel", (e) => {
+    if (e.ctrlKey) return;
+    e.preventDefault();
+    const p = at(e);
+    send({ t: "scroll", x: p[0], y: p[1], dy: Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 40)), dx: Math.sign(e.deltaX) * Math.round(Math.abs(e.deltaX) / 40) });
+  }, { passive: false });
+
+  const text = $("text");
+  const flush = () => { if (text.value) { send({ t: "type", text: text.value }); text.value = ""; } };
+  $("sendtext").onclick = flush;
+  text.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (text.value) flush(); else send({ t: "key", combo: "return" }); } });
+  for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => { flush(); send({ t: "key", combo: b.dataset.key }); };
+  for (const b of document.querySelectorAll("[data-scroll]")) b.onclick = () => send({ t: "scroll", x: (last || [size.w / 2])[0], y: (last || [0, size.h / 2])[1], dy: Number(b.dataset.scroll), dx: 0 });
+  // A physical keyboard, when the text box is not in use: keys go straight to the window.
+  const NAMED = { Enter: "return", Backspace: "delete", Tab: "tab", Escape: "escape", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", " ": "space" };
+  document.addEventListener("keydown", (e) => {
+    if (document.activeElement === text || e.isComposing) return;
+    const mods = [e.metaKey && "cmd", e.ctrlKey && "ctrl", e.altKey && "alt"].filter(Boolean);
+    if (NAMED[e.key]) { e.preventDefault(); send({ t: "key", combo: [...mods, e.shiftKey && "shift", NAMED[e.key]].filter(Boolean).join("+") }); }
+    else if (e.key.length === 1) { e.preventDefault(); if (mods.length) send({ t: "key", combo: [...mods, e.shiftKey && "shift", e.key.toLowerCase()].filter(Boolean).join("+") }); else send({ t: "type", text: e.key }); }
+  });
+
+  $("dragmode").onclick = () => { dragMode = !dragMode; $("dragmode").classList.toggle("on", dragMode); stage.classList.toggle("drag", dragMode); };
+  let zoom = 1;
+  $("zoom").onclick = () => { zoom = zoom >= 3 ? 1 : zoom + 1; img.style.width = `${zoom * 100}%`; $("zoom").textContent = zoom === 1 ? "放大" : `${zoom}×`; };
+  $("done").onclick = async () => { await send({ t: "done" }); over = true; say("已经交还给助理，可以关掉这个页面。"); };
+  frames();
+})();
+</script>
+</body>
+</html>

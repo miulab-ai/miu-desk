@@ -311,7 +311,11 @@ let handOff = "It is a password field. Passwords are the owner's to type: hand t
 func isSecure(_ e: AXUIElement) -> Bool { axString(e, "AXRole") == "AXSecureTextField" || axString(e, "AXSubrole") == "AXSecureTextField" }
 
 // Refuses when the keyboard focus of the app that would get the keys is in a password field.
+// True while a request made on the owner's behalf is handled (their own typing during a hand-off).
+var ownerInput = false
+
 func guardFocus(_ w: Win) throws {
+    if ownerInput { return }   // a password is the owner's to type
     let pid = w.id != 0 ? w.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     guard pid != 0, let f = attr(axApp(pid), "AXFocusedUIElement") else { return }
     if CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement) { throw Fail(message: handOff) }
@@ -696,6 +700,7 @@ func launch(_ req: [String: Any]) throws -> [String: Any] {
 }
 
 func handle(_ req: [String: Any]) -> [String: Any] {
+    ownerInput = (req["owner"] as? Bool) == true
     do {
         switch req["cmd"] as? String {
         case "status": return status()

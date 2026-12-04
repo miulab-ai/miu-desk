@@ -48,6 +48,7 @@ const desk = await serve(join(HOME, "run", "desk.sock"), (req) => {
   if (req.cmd === "status") return { ok: true, pid: 1, display: "1920×1080 points", accessibility: true, screenRecording: true };
   if (req.cmd === "open") return /terminal/i.test(req.app) ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
     : { ok: true, name: "Notes", bundle: "com.apple.Notes", pid: 9, launched: false, windows: [{ id: 7, title: "Notes", w: 800, h: 600 }] };
+  if (req.cmd === "state" && req.shot) fs.writeFileSync(req.shot, "jpeg-bytes");
   if (req.cmd === "state") return { ok: true, window: 7, app: "Notes", title: "Notes", frameW: 800, frameH: 600, tree: "", nodes: nodes() };
   if (req.cmd === "click") {
     if (req.index === 2) mac.notes++;
@@ -159,6 +160,42 @@ ok("finish releases the devices, closes the task's tabs and forgets the diffs", 
 
 r = await cli(["nodejs"], `await use.tab("https://shop.test/")`, { MIU_USE_EGO: join(HOME, "no-such-ego") });
 ok("without ego lite, a tab says what is missing", r.code === 1 && r.out.includes("ego lite") && r.out.includes("MIU_USE_EGO"), r.out);
+
+// ---- a hand-off link ------------------------------------------------------------------
+// The real relay, a pretend owner's browser (this process), the pretend Mac helper.
+{
+  const crypto = await import("node:crypto");
+  const port = 20000 + Math.floor(Math.random() * 20000);
+  const relay = spawn(process.execPath, [join(REPO, "relay", "handoff-relay.mjs")], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" });
+  await new Promise((f) => setTimeout(f, 600));
+  const relayEnv = { MIU_USE_RELAY: `http://127.0.0.1:${port}`, MIU_USE_RELAY_LINK: "https://relay.test" };
+  r = await cli(["nodejs"], `const app = await use.app("Notes")\nawait app.handOff("sign in")`, relayEnv);
+  const link = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
+  ok("with a relay configured, handOff prints a link for the owner", r.code === 0 && !!link && r.out.includes("15 minutes"), r.out);
+  const [, id, k] = link || [];
+  const key = Buffer.from(k || "", "base64url"), base = `http://127.0.0.1:${port}/h/${id}`, guest = "g".repeat(20);
+  const sealed = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
+  let head = null, raw = Buffer.alloc(0);
+  for (let i = 0; i < 20 && !head; i++) {
+    const f = await fetch(`${base}/frame?after=0&c=${guest}`).catch(() => null);
+    if (f?.status === 200) {
+      raw = Buffer.from(await f.arrayBuffer());
+      const d = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+      d.setAuthTag(raw.subarray(raw.length - 16));
+      const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
+      head = { ...JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString()), picture: plain.subarray(4 + plain.readUInt32BE(0)).toString() };
+    } else await new Promise((f) => setTimeout(f, 300));
+  }
+  ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", head?.app === "Notes" && head?.w === 800 && head?.picture === "jpeg-bytes" && !raw.includes("jpeg-bytes") && !raw.includes("Notes"), JSON.stringify(head));
+  const other = await fetch(`${base}/frame?after=0&c=${"h".repeat(20)}`);
+  ok("a second browser is turned away", other.status === 403, String(other.status));
+  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }, { t: "done" }]) await fetch(`${base}/event?c=${guest}`, { method: "POST", body: sealed(e) });
+  await new Promise((f) => setTimeout(f, 2500));
+  ok("the owner's click and typing reach the window as the owner's", mac.requests.some((q) => q.cmd === "click" && q.x === 40 && q.y === 50 && q.owner === true && q.window === 7) && mac.requests.some((q) => q.cmd === "type" && q.text === "s3cret" && q.owner === true));
+  r = await cli(["nodejs"], `const app = await use.app("Notes")\nawait app.takeBack()`, relayEnv);
+  ok("takeBack says the owner pressed done and leaves no hand-off files behind", r.code === 0 && r.out.includes('pressed "done"') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
+  relay.kill();
+}
 
 const skill = (await cli(["skill"])).out;
 ok("skill prints the guide", skill.includes("# miu-use") && skill.includes("What is refused"));
