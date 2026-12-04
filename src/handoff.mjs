@@ -149,6 +149,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
       let e;
       try { e = JSON.parse(open(queue.shift()).toString()); } catch { continue; }   // not sealed with our key
       const n = (v) => Number(v) || 0;
+      if (e.t === "ping") { if (up()) ws.send(frame({ pong: n(e.n) })); continue; }   // the page measures the way here and back
       let out;
       if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
       else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });

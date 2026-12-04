@@ -30,6 +30,7 @@
 <body>
 <header>
   <div id="what">正在连接…</div>
+  <small id="meter" style="color:var(--dim);white-space:nowrap"></small>
   <button id="zoom" title="放大或缩小画面">放大</button>
   <button id="done">我弄好了</button>
 </header>
@@ -85,6 +86,8 @@
     const len = new DataView(plain.buffer).getUint32(0);
     const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
     if (head.closed) { over = true; return say(head.closed); }
+    if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
+    pictures++;
     if (size.w !== head.w || size.h !== head.h) { size = { w: head.w, h: head.h }; layout(); }
     $("what").innerHTML = "";
     $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
@@ -93,6 +96,12 @@
     img.src = url;
     if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
   }
+  // How the line is doing, shown small in the header: the way to the Mac and back, and pictures a second.
+  const pings = new Map();
+  let lag = null, pictures = 0, rate = 0, pingNo = 0;
+  function meter() { $("meter").textContent = lag === null ? "" : `往返 ${lag} ms · ${rate} 张/秒`; }
+  setInterval(() => { rate = Math.round(pictures / 2); pictures = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
+
   // One connection, kept open: pictures arrive on it as they are taken, input leaves on it at once.
   function frames() {
     if (over) return;
