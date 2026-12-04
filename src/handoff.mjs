@@ -3,7 +3,7 @@
 //
 // Three parties. This file is the host: a small process on the Mac, started by handOff() and
 // stopped by takeBack(). It takes pictures of the window through Miu Desk and sends the owner's
-// input back to Miu Desk. The relay (relay/handoff-relay.mjs, on a machine both sides can reach)
+// input back to Miu Desk (needs Node 22 or newer, for its WebSocket). The relay (relay/handoff-relay.mjs, on a machine both sides can reach)
 // passes messages between the host and the owner's browser. Both connect out to it, so the Mac
 // opens no port. Everything is sealed with a key that exists only here and in the part of the
 // link after #, which a browser does not send to any server: the relay sees neither the
@@ -62,8 +62,6 @@ async function host(path) {
   const state = readJson(path, null);
   if (!state) process.exit(1);
   const key = Buffer.from(state.key, "base64url");
-  const url = `${state.relay}/h/${state.id}`;
-  const headers = { "x-host-key": state.hostKey };
   const log = (text) => { try { fs.appendFileSync(path.replace(/\.json$/, ".log"), `${new Date().toISOString()} ${text}\n`); } catch {} };
 
   const seal = (plain) => {
@@ -82,14 +80,18 @@ async function host(path) {
     n.writeUInt32BE(h.length);
     return seal(Buffer.concat([n, h, picture]));
   };
-  const post = (what, body) => fetch(`${url}/${what}`, { method: "POST", headers, body, signal: AbortSignal.timeout(30_000) });
 
-  let over = false;
+  // One connection out to the relay, kept open: pictures go up it, the owner's input comes down.
+  let ws = null, watching = false, over = false, lastHash = "";
+  let wake = () => {};
+  const nap = (ms) => new Promise((r) => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
+  const up = () => ws && ws.readyState === 1;
+
   const finish = async (message, done = false) => {
     if (over) return;
     over = true;
     if (done) fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
-    try { await post("frame", frame({ closed: message })); await sleep(1500); await post("end"); } catch {}
+    try { if (up()) { ws.send(frame({ closed: message })); ws.send("end"); await sleep(500); } } catch {}
     log(`over: ${message}`);
     process.exit(0);
   };
@@ -138,31 +140,52 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
   };
 
   // The owner's input, in the order it was made.
-  (async () => {
-    while (!over) {
-      let res;
-      try { res = await fetch(`${url}/events`, { headers, signal: AbortSignal.timeout(40_000) }); } catch { await sleep(1000); continue; }
-      if (res.status === 410) return finish("交接结束了。");
-      if (!res.ok) { await sleep(1000); continue; }   // 404 until the first picture has opened the session
-      for (const b of (await res.json()).events || []) {
-        let e;
-        try { e = JSON.parse(open(Buffer.from(b, "base64")).toString()); } catch { continue; }   // not sealed with our key
-        const n = (v) => Number(v) || 0;
-        let out;
-        if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
-        else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
-        else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)) });
-        else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
-        else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
-        else if (e.t === "done") return finish("已经交还给助理，可以关掉这个页面。", true);
-        if (out && !out.ok) log(`${e.t} refused: ${out.error}`);   // never the text that was typed
-      }
+  const queue = [];
+  let busy = false;
+  const pump = async () => {
+    if (busy) return;
+    busy = true;
+    while (queue.length && !over) {
+      let e;
+      try { e = JSON.parse(open(queue.shift()).toString()); } catch { continue; }   // not sealed with our key
+      const n = (v) => Number(v) || 0;
+      let out;
+      if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
+      else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
+      else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)) });
+      else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
+      else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
+      else if (e.t === "done") return finish("已经交还给助理，可以关掉这个页面。", true);
+      if (out && !out.ok) log(`${e.t} refused: ${out.error}`);   // never the text that was typed
+      wake();   // look again now, not at the next tick
     }
-  })();
+    busy = false;
+  };
 
-  // Pictures: a new one whenever what is shown looks different.
-  let lastHash = "", watching = false, misses = 0;
+  const connect = () => {
+    if (over) return;
+    const w = new WebSocket(`${state.relay.replace(/^http/, "ws")}/h/${state.id}/host`);
+    w.binaryType = "arraybuffer";
+    w.onopen = () => { w.send(JSON.stringify({ hostKey: state.hostKey })); ws = w; lastHash = ""; wake(); };
+    w.onmessage = (m) => {
+      if (typeof m.data !== "string") { queue.push(Buffer.from(m.data)); return void pump(); }
+      try { const c = JSON.parse(m.data); if (typeof c.watching === "boolean") { watching = c.watching; wake(); } } catch {}
+    };
+    w.onerror = () => {};
+    w.onclose = (e) => {
+      if (ws === w) ws = null;
+      if (e.code === 4410 || e.code === 4403) return finish("交接结束了。");
+      log(`relay connection closed (${e.code}), connecting again`);
+      setTimeout(connect, 1000);
+    };
+  };
+  connect();
+
+  // Pictures: a new one whenever what is shown looks different. While the owner is watching, look
+  // often, and right after each thing they do; otherwise only keep the relay's copy fresh.
+  let misses = 0, same = 0;
   while (!over) {
+    if (!up()) { await nap(300); continue; }
     const res = await target.look();
     if (!res?.ok) {
       log(`could not look: ${res?.error || "no answer"}`);
@@ -172,16 +195,15 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     }
     misses = 0;
     let picture;
-    try { picture = fs.readFileSync(shot); } catch { await sleep(500); continue; }
+    try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
     const hash = crypto.createHash("sha1").update(picture).digest("hex");
-    if (hash !== lastHash || !watching) {
-      try {
-        const r = await post("frame", frame({ w: res.frameW, h: res.frameH, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));
-        if (r.status === 410 || r.status === 403) return finish("交接结束了。");
-        if (r.ok) { lastHash = hash; watching = (await r.json()).watching; }
-      } catch (e) { log(`relay unreachable: ${e.message}`); await sleep(2000); }
+    if (hash === lastHash) same++;
+    else if (up() && ws.bufferedAmount < 64_000) {   // a slow line skips pictures instead of queueing them
+      ws.send(frame({ w: res.frameW, h: res.frameH, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));
+      lastHash = hash;
+      same = 0;
     }
-    await sleep(watching ? 150 : 1500);
+    await nap(!watching ? 2000 : same < 30 ? 50 : 250);
   }
 }
 

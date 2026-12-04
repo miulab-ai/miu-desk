@@ -26,6 +26,7 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import ImageIO
 
 let maxFrameWidth = 1600.0
 let maxElements = 600
@@ -440,9 +441,34 @@ func apps() -> [String: Any] {
     return ["ok": true, "text": lines.joined(separator: "\n")]
 }
 
+// The window server's own picture of a window, taken in this process: a few tens of milliseconds
+// where starting screencapture and sips takes a few hundred. The SDK no longer declares the
+// function, so it is looked up by name; when that fails, capture() falls back to the commands.
+private typealias WindowImageFn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+private let windowImage: WindowImageFn? = {
+    guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+    return unsafeBitCast(sym, to: WindowImageFn.self)
+}()
+
+func captureDirect(_ w: Win, _ path: String, _ fw: Int, _ fh: Int) -> Bool {
+    guard let fn = windowImage, fw > 0, fh > 0 else { return false }
+    let shot = w.id == 0
+        ? fn(CGDisplayBounds(CGMainDisplayID()), CGWindowListOption.optionOnScreenOnly.rawValue, kCGNullWindowID, 0)
+        : fn(CGRect.null, CGWindowListOption.optionIncludingWindow.rawValue, UInt32(w.id), CGWindowImageOption.boundsIgnoreFraming.rawValue)
+    guard let image = shot?.takeRetainedValue(), image.width > 1 else { return false }
+    guard let ctx = CGContext(data: nil, width: fw, height: fh, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+    ctx.interpolationQuality = .medium
+    ctx.draw(image, in: CGRect(x: 0, y: 0, width: fw, height: fh))
+    guard let small = ctx.makeImage(),
+          let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.jpeg" as CFString, 1, nil) else { return false }
+    CGImageDestinationAddImage(dest, small, [kCGImageDestinationLossyCompressionQuality: 0.7] as CFDictionary)
+    return CGImageDestinationFinalize(dest)
+}
+
 func capture(_ w: Win, _ path: String) throws -> (Int, Int) {
     try needScreen()
     let f = frame(of: w)
+    if captureDirect(w, path, f.w, f.h) { return (f.w, f.h) }
     let args = w.id == 0 ? ["-x", "-m", "-t", "jpg", path] : ["-x", "-o", "-l", String(w.id), "-t", "jpg", path]
     let (rc, out) = run("/usr/sbin/screencapture", args)
     guard rc == 0, FileManager.default.fileExists(atPath: path) else { throw Fail(message: "screencapture failed: \(out)") }

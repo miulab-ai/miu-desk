@@ -173,25 +173,38 @@ ok("without ego lite, a tab says what is missing", r.code === 1 && r.out.include
   const link = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
   ok("with a relay configured, handOff prints a link for the owner", r.code === 0 && !!link && r.out.includes("15 minutes"), r.out);
   const [, id, k] = link || [];
-  const key = Buffer.from(k || "", "base64url"), base = `http://127.0.0.1:${port}/h/${id}`, guest = "g".repeat(20);
+  const key = Buffer.from(k || "", "base64url"), guest = "g".repeat(20);
   const sealed = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
+  const base = `ws://127.0.0.1:${port}/h/${id}`;
   let head = null, raw = Buffer.alloc(0);
-  for (let i = 0; i < 20 && !head; i++) {
-    const f = await fetch(`${base}/frame?after=0&c=${guest}`).catch(() => null);
-    if (f?.status === 200) {
-      raw = Buffer.from(await f.arrayBuffer());
+  // The host opens the session a moment after handOff returns; like the page, try until it is there.
+  let browser;
+  const open = () => {
+    browser = new WebSocket(`${base}/guest?c=${guest}`);
+    browser.binaryType = "arraybuffer";
+    browser.onerror = () => {};
+    browser.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); };
+    browser.onmessage = (m) => {
+      if (head) return;
+      raw = Buffer.from(m.data);
       const d = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
       d.setAuthTag(raw.subarray(raw.length - 16));
       const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
       head = { ...JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString()), picture: plain.subarray(4 + plain.readUInt32BE(0)).toString() };
-    } else await new Promise((f) => setTimeout(f, 300));
-  }
+    };
+  };
+  open();
+  for (let i = 0; i < 30 && !head; i++) await new Promise((f) => setTimeout(f, 200));
   ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", head?.app === "Notes" && head?.w === 800 && head?.picture === "jpeg-bytes" && !raw.includes("jpeg-bytes") && !raw.includes("Notes"), JSON.stringify(head));
-  const other = await fetch(`${base}/frame?after=0&c=${"h".repeat(20)}`);
-  ok("a second browser is turned away", other.status === 403, String(other.status));
-  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }, { t: "done" }]) await fetch(`${base}/event?c=${guest}`, { method: "POST", body: sealed(e) });
-  await new Promise((f) => setTimeout(f, 2500));
-  ok("the owner's click and typing reach the window as the owner's", mac.requests.some((q) => q.cmd === "click" && q.x === 40 && q.y === 50 && q.owner === true && q.window === 7) && mac.requests.some((q) => q.cmd === "type" && q.text === "s3cret" && q.owner === true));
+  const otherCode = await new Promise((f) => { const o = new WebSocket(`${base}/guest?c=${"h".repeat(20)}`); o.onclose = (e) => f(e.code); o.onerror = () => {}; setTimeout(() => f(0), 3000); });
+  ok("a second browser is turned away", otherCode === 4403, String(otherCode));
+  const before = Date.now();
+  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }]) browser.send(sealed(e));
+  for (let i = 0; i < 40 && !mac.requests.some((q) => q.cmd === "type" && q.owner === true); i++) await new Promise((f) => setTimeout(f, 50));
+  ok("the owner's click and typing reach the window as the owner's, promptly", mac.requests.some((q) => q.cmd === "click" && q.x === 40 && q.y === 50 && q.owner === true && q.window === 7) && mac.requests.some((q) => q.cmd === "type" && q.text === "s3cret" && q.owner === true) && Date.now() - before < 1500, `${Date.now() - before}ms`);
+  browser.send(sealed({ t: "done" }));
+  const ended = await new Promise((f) => { browser.onclose = (e) => f(e.code); setTimeout(() => f(0), 3000); });
+  ok("pressing done ends the link", ended === 4410, String(ended));
   r = await cli(["nodejs"], `const app = await use.app("Notes")\nawait app.takeBack()`, relayEnv);
   ok("takeBack says the owner pressed done and leaves no hand-off files behind", r.code === 0 && r.out.includes('pressed "done"') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
   relay.kill();

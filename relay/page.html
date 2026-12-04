@@ -58,45 +58,53 @@
   let guest = sessionStorage.getItem("guest");
   if (!guest) { guest = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/[+/=]/g, "x"); sessionStorage.setItem("guest", guest); }
   const base = `/h/${id}`;
-  let seq = 0, size = { w: 1, h: 1 }, over = false, last = null;
+  let size = { w: 1, h: 1 }, over = false, last = null, ws = null, got = 0, shown = 0, failures = 0;
 
   async function send(event) {
-    if (over) return;
+    if (over || !ws || ws.readyState !== 1) return;
     const iv = crypto.getRandomValues(new Uint8Array(12));
     const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(event))));
     const out = new Uint8Array(12 + sealed.length);
     out.set(iv); out.set(sealed, 12);
-    await fetch(`${base}/event?c=${guest}`, { method: "POST", body: out }).catch(() => {});
+    if (ws && ws.readyState === 1) ws.send(out);
   }
 
   const img = $("screen"), stage = $("stage");
-  async function frames() {
-    let failures = 0;
-    while (!over) {
-      let r;
-      try { r = await fetch(`${base}/frame?after=${seq}&c=${guest}`); } catch { if (++failures > 20) return say("连接断了。请回到聊天里让助理重新发链接。"); await new Promise((f) => setTimeout(f, 1000)); continue; }
-      failures = 0;
-      if (r.status === 204) continue;
-      if (r.status === 403) return say("这个链接已经在另一个浏览器里打开了。");
-      if (r.status === 404) return say("这个链接已经失效了。");
-      if (r.status === 410) { over = true; return say("交接结束了，可以关掉这个页面。"); }
-      if (!r.ok) { await new Promise((f) => setTimeout(f, 1000)); continue; }
-      seq = Number(r.headers.get("x-seq")) || seq + 1;
-      const buf = new Uint8Array(await r.arrayBuffer());
-      let plain;
-      try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
-      catch { return say("这个链接的密钥不对，打不开画面。请让助理重新发一个。"); }
-      const n = new DataView(plain.buffer).getUint32(0);
-      const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + n)));
-      if (head.closed) { over = true; return say(head.closed); }
-      size = { w: head.w, h: head.h };
-      $("what").innerHTML = "";
-      $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
-      const url = URL.createObjectURL(new Blob([plain.slice(4 + n)], { type: head.type || "image/jpeg" }));
-      const old = img.src;
-      img.src = url;
-      if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
-    }
+  async function show(data) {
+    const n = ++got;
+    const buf = new Uint8Array(data);
+    let plain;
+    try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
+    catch { over = true; return say("这个链接的密钥不对，打不开画面。请让助理重新发一个。"); }
+    if (n < shown) return;   // a newer picture is already up
+    shown = n;
+    const len = new DataView(plain.buffer).getUint32(0);
+    const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
+    if (head.closed) { over = true; return say(head.closed); }
+    size = { w: head.w, h: head.h };
+    $("what").innerHTML = "";
+    $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
+    const url = URL.createObjectURL(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
+    const old = img.src;
+    img.src = url;
+    if (old) setTimeout(() => URL.revokeObjectURL(old), 2000);
+  }
+  // One connection, kept open: pictures arrive on it as they are taken, input leaves on it at once.
+  function frames() {
+    if (over) return;
+    const w = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/guest?c=${guest}`);
+    w.binaryType = "arraybuffer";
+    w.onopen = () => { ws = w; failures = 0; };
+    w.onmessage = (m) => { if (typeof m.data !== "string") show(m.data); };
+    w.onclose = (e) => {
+      if (ws === w) ws = null;
+      if (over) return;
+      if (e.code === 4403) { over = true; return say("这个链接已经在另一个浏览器里打开了。"); }
+      if (e.code === 4404 && ++failures > 5) { over = true; return say("这个链接已经失效了。"); }   // the Mac may be a moment behind the link
+      if (e.code === 4410) { over = true; return say("交接结束了，可以关掉这个页面。"); }
+      if (e.code !== 4404 && ++failures > 20) { over = true; return say("连接断了。请回到聊天里让助理重新发链接。"); }
+      setTimeout(frames, 1000);
+    };
   }
 
   // Where on the remote window a point on the picture is.

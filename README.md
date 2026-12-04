@@ -129,8 +129,8 @@ passes their taps and typing on to it; a "done" button gives it back.
 ```
 
 - The Mac and the owner's browser both connect out to the relay (`relay/handoff-relay.mjs`: one
-  Node process, no packages, plain HTTP behind any reverse proxy that holds the certificate). The
-  Mac opens no port.
+  Node process, no packages, a WebSocket each way, behind any reverse proxy that holds the
+  certificate). The Mac opens no port.
 - Pictures and input are sealed with a key that exists on the Mac and in the part of the link after
   `#`, which browsers do not send to servers. The relay passes on what it cannot read.
 - A link is for one window, works in the first browser that opens it, and ends after 15 minutes, on
@@ -138,7 +138,8 @@ passes their taps and typing on to it; a "done" button gives it back.
 - What the owner types goes to the window as key events and is not logged or returned to the
   agent. A password field does not refuse the owner.
 - Whoever has the whole link can operate that window until it ends. There is no second check yet.
-- It is a few pictures a second, not video: enough for signing in, a code, a slider.
+- It is pictures, not video: a new one whenever the window changes, about a tenth to a third of a
+  second after a key press on a good line. Enough for signing in, a code, a slider.
 
 ## Limits, said plainly
 
