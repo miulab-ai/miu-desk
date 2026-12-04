@@ -148,6 +148,9 @@ passes their taps and typing on to it; a "done" button gives it back.
   "done", or when the agent takes the window back.
 - What the owner types goes to the window as key events and is not logged or returned to the
   agent. A password field does not refuse the owner.
+- `handoff.done` in config.json is a shell command run when the owner presses "done", with the
+  holder (the task that handed off) in `MIU_USE_HOLDER`: the way to tell whatever is waiting
+  for the owner, instead of the owner having to say so.
 - Whoever has the whole link can operate that window until it ends. There is no second check yet.
 - On the page a mouse works as it does on the Mac (press, move, release, wheel), and typing goes
   through the browser's own text input, so input methods and paste work. On a touch screen a tap

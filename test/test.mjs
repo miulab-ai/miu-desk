@@ -168,7 +168,7 @@ ok("without ego lite, a tab says what is missing", r.code === 1 && r.out.include
   const port = 20000 + Math.floor(Math.random() * 20000);
   const relay = spawn(process.execPath, [join(REPO, "relay", "handoff-relay.mjs")], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" });
   await new Promise((f) => setTimeout(f, 600));
-  const relayEnv = { MIU_USE_RELAY: `http://127.0.0.1:${port}`, MIU_USE_RELAY_LINK: "https://relay.test" };
+  const relayEnv = { MIU_USE_RELAY: `http://127.0.0.1:${port}`, MIU_USE_RELAY_LINK: "https://relay.test", MIU_USE_HANDOFF_DONE: `printf %s "$MIU_USE_HOLDER" > "${join(HOME, "done-said")}"` };
   r = await cli(["nodejs"], `const app = await use.app("Notes")\nawait app.handOff("sign in")`, relayEnv);
   const link = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
   ok("with a relay configured, handOff prints a link for the owner", r.code === 0 && !!link && r.out.includes("15 minutes"), r.out);
@@ -205,6 +205,9 @@ ok("without ego lite, a tab says what is missing", r.code === 1 && r.out.include
   browser.send(sealed({ t: "done" }));
   const ended = await new Promise((f) => { browser.onclose = (e) => f(e.code); setTimeout(() => f(0), 3000); });
   ok("pressing done ends the link", ended === 4410, String(ended));
+  await new Promise((r) => setTimeout(r, 300));
+  const told = (() => { try { return fs.readFileSync(join(HOME, "done-said"), "utf8"); } catch { return null; } })();
+  ok("pressing done runs the configured command, with the holder's name", !!told && told.length > 0, String(told));
   r = await cli(["nodejs"], `const app = await use.app("Notes")\nawait app.takeBack()`, relayEnv);
   ok("takeBack says the owner pressed done and leaves no hand-off files behind", r.code === 0 && r.out.includes('pressed "done"') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
   relay.kill();

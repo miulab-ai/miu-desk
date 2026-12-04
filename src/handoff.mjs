@@ -34,12 +34,13 @@ const file = join(RUN, `handoff-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to, `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links. */
+/** Where hand-offs meet, and `handoff.done`: a shell command run when the owner presses "done" (it gets MIU_USE_HOLDER, the task that handed off, so that whatever waits for the owner can be told).
+ * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to, `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links. */
 function relay() {
   const conf = readJson(join(HOME, "config.json"), {})?.handoff || {};
   const base = (process.env.MIU_USE_RELAY || conf.relay || "").replace(/\/+$/, "");
   const stun = Array.isArray(conf.stun) ? conf.stun : ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"];
-  return base ? { base, stun, link: (process.env.MIU_USE_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
+  return base ? { base, stun, onDone: process.env.MIU_USE_HANDOFF_DONE || (typeof conf.done === "string" ? conf.done : ""), link: (process.env.MIU_USE_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
 }
 
 /** Starts the host for one Mac window ({ window }) or one browser tab ({ kind: "tab", space, label }). Returns { url, minutes }, or null when no relay is configured. */
@@ -47,7 +48,7 @@ export async function startHandoff({ kind = "mac", window, space, label, app, re
   const r = relay();
   if (!r) return null;
   await stopHandoff();
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, kind, window, space, label, app, reason, started: Date.now(), done: false };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, kind, window, space, label, app, reason, started: Date.now(), done: false };
   fs.mkdirSync(RUN, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
@@ -111,7 +112,10 @@ async function host(path) {
   const finish = async (message, done = false) => {
     if (over) return;
     over = true;
-    if (done) fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
+    if (done) {
+      fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
+      if (state.onDone) { try { spawn("/bin/sh", ["-c", state.onDone], { detached: true, stdio: "ignore", env: { ...process.env, MIU_USE_HOLDER: state.holder } }).unref(); } catch (err) { log(`done command: ${err.message}`); } }
+    }
     try { toBrowser(frame({ closed: message })); if (up()) { ws.send(frame({ closed: message })); ws.send("end"); } await sleep(500); } catch {}
     log(`over: ${message}`);
     process.exit(0);
