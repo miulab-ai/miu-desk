@@ -2,49 +2,60 @@
 <html lang="zh">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>交接</title>
 <style>
   :root { color-scheme: light dark; --bar: #f4f4f5; --line: #d4d4d8; --ink: #18181b; --dim: #71717a; --go: #16a34a; --on: #2563eb; }
   @media (prefers-color-scheme: dark) { :root { --bar: #18181b; --line: #3f3f46; --ink: #f4f4f5; --dim: #a1a1aa; } }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; height: 100%; font: 15px/1.4 -apple-system, "PingFang SC", system-ui, sans-serif; color: var(--ink); background: #000; }
-  body { display: flex; flex-direction: column; }
-  header, footer { background: var(--bar); padding: 8px 10px; display: flex; gap: 8px; align-items: center; flex: none; }
-  header { border-bottom: 1px solid var(--line); }
-  footer { border-top: 1px solid var(--line); flex-wrap: wrap; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; font: 15px/1.4 -apple-system, "PingFang SC", system-ui, sans-serif; color: var(--ink); background: #111; }
+  body { display: flex; flex-direction: column; position: fixed; inset: 0 0 auto 0; }
+  header, footer { background: var(--bar); padding: 6px 10px; display: flex; gap: 8px; align-items: center; flex: none; }
+  header { border-bottom: 1px solid var(--line); padding-top: max(6px, env(safe-area-inset-top)); }
+  footer { border-top: 1px solid var(--line); padding-bottom: max(6px, env(safe-area-inset-bottom)); overflow-x: auto; }
+  @media (hover: hover) and (pointer: fine) { footer { display: none; } }
   #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #what small { color: var(--dim); }
-  #stage { flex: 1; overflow: auto; background: #111; -webkit-overflow-scrolling: touch; }
-  #screen { display: block; margin: 0 auto; height: auto; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
-  #stage.drag #screen { touch-action: none; cursor: grab; }
-  button { font: inherit; padding: 7px 11px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
+  #what small, #meter { color: var(--dim); }
+  #meter { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #111; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; cursor: default; }
+  #box { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; background: #000; box-shadow: 0 0 0 1px #333; }
+  #box > * { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; display: block; }
+  #video { object-fit: fill; visibility: hidden; }
+  #box.video #video { visibility: visible; }
+  #box.video #screen { visibility: hidden; }
+  /* Where typing lands. Invisible, except while an input method is composing: then it shows what is being composed. */
+  #keys { position: absolute; left: 8px; top: 8px; width: 2px; height: 24px; padding: 0; margin: 0; border: 0; outline: 0; resize: none; overflow: hidden; white-space: nowrap; opacity: 0; font: 16px/24px inherit; background: var(--bar); color: var(--ink); caret-color: transparent; pointer-events: none; z-index: 2; }
+  #keys.composing { opacity: 1; width: auto; min-width: 9em; padding: 0 8px; border-radius: 6px; box-shadow: 0 2px 10px #0008; caret-color: auto; }
+  button { font: inherit; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); white-space: nowrap; touch-action: manipulation; }
+  button:active { background: var(--line); }
   button.on { background: var(--on); border-color: var(--on); color: #fff; }
   #done { background: var(--go); border-color: var(--go); color: #fff; font-weight: 600; }
-  #text { flex: 1; min-width: 120px; font: inherit; padding: 7px 10px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); }
-  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bar); font-size: 17px; }
+  #tip { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); background: #000a; color: #fff; padding: 6px 12px; border-radius: 999px; font-size: 13px; pointer-events: none; transition: opacity .4s; white-space: nowrap; z-index: 3; }
+  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bar); font-size: 17px; z-index: 9; }
   #msg.show { display: flex; }
 </style>
 </head>
 <body>
 <header>
   <div id="what">正在连接…</div>
-  <small id="meter" style="color:var(--dim);white-space:nowrap"></small>
-  <button id="zoom" title="放大或缩小画面">放大</button>
+  <span id="meter"></span>
   <button id="done">我弄好了</button>
 </header>
-<div id="stage"><canvas id="screen" width="2" height="2"></canvas></div>
+<div id="stage">
+  <div id="box"><canvas id="screen" width="2" height="2"></canvas><video id="video" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5-page" disablepictureinpicture></video></div>
+  <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="键盘输入"></textarea>
+  <div id="tip" style="opacity:0"></div>
+</div>
 <footer>
-  <input id="text" placeholder="在这里打字，再点发送" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-  <button id="sendtext">发送</button>
+  <button id="kb">键盘</button>
   <button data-key="return">回车</button>
   <button data-key="delete">退格</button>
   <button data-key="tab">Tab</button>
   <button data-key="escape">Esc</button>
-  <button data-scroll="-6">上滚</button>
-  <button data-scroll="6">下滚</button>
-  <button id="dragmode" title="打开后，在画面上拖动会变成按住鼠标拖动（滑块验证码用）">拖拽</button>
+  <button data-key="cmd+a">全选</button>
+  <button id="paste">粘贴</button>
+  <button id="fit">还原大小</button>
 </footer>
 <div id="msg"></div>
 <script>
@@ -59,7 +70,8 @@
   let guest = sessionStorage.getItem("guest");
   if (!guest) { guest = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/[+/=]/g, "x"); sessionStorage.setItem("guest", guest); }
   const base = `/h/${id}`;
-  let size = { w: 1, h: 1 }, over = false, last = null, ws = null, failures = 0;
+  const touchy = matchMedia("(pointer: coarse)").matches;
+  let size = { w: 1, h: 1 }, over = false, ws = null, failures = 0;
   let pc = null, dc = null;   // the direct connection to the Mac, when there is one
 
   async function seal(event) {
@@ -69,28 +81,82 @@
     out.set(iv); out.set(sealed, 12);
     return out;
   }
-  // Input goes straight to the Mac when connected to it, else through the relay.
-  async function send(event) {
-    if (over) return;
-    const out = await seal(event);
-    if (dc && dc.readyState === "open") dc.send(out);
-    else if (ws && ws.readyState === 1) ws.send(out);
+  // Input goes straight to the Mac when connected to it, else through the relay. One after
+  // another: sealing takes a moment, and a key must not overtake the one before it.
+  let line = Promise.resolve();
+  function send(event) {
+    if (over) return line;
+    return (line = line.then(async () => {
+      const out = await seal(event);
+      if (dc && dc.readyState === "open") dc.send(out);
+      else if (ws && ws.readyState === 1) ws.send(out);
+    }).catch(() => {}));
+  }
+  const viaRelay = async (event) => { const out = await seal(event); if (ws && ws.readyState === 1) ws.send(out); };
+
+  const stage = $("stage"), box = $("box"), canvas = $("screen"), video = $("video"), pen = canvas.getContext("2d"), keys = $("keys");
+
+  // ---- where the window sits on the page ----
+  // It is shown whole, at one point to one CSS pixel or smaller to fit; two fingers (or pinching
+  // a trackpad) enlarge it and move it about. `view.z` is that enlargement, x and y its place.
+  const view = { z: 1, x: 0, y: 0 };
+  let scale = 1;
+  function layout() {
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    scale = Math.min(sw / size.w, sh / size.h, 1) * view.z;
+    const cw = size.w * scale, ch = size.h * scale;
+    view.x = cw <= sw ? (sw - cw) / 2 : Math.min(0, Math.max(sw - cw, view.x));
+    view.y = ch <= sh ? (sh - ch) / 2 : Math.min(0, Math.max(sh - ch, view.y));
+    box.style.width = `${size.w}px`; box.style.height = `${size.h}px`;
+    box.style.transform = `translate(${view.x}px, ${view.y}px) scale(${scale})`;
+  }
+  function zoomAt(cx, cy, factor) {
+    const r = stage.getBoundingClientRect(), px = cx - r.left, py = cy - r.top;
+    const z = Math.min(8, Math.max(1, view.z * factor)), by = z / view.z;
+    view.x = px - (px - view.x) * by; view.y = py - (py - view.y) * by; view.z = z;
+    layout();
+  }
+  // The page is as tall as what is left above an on-screen keyboard.
+  const fitBody = () => { document.body.style.height = `${window.visualViewport ? visualViewport.height : innerHeight}px`; if (window.visualViewport) document.body.style.top = `${visualViewport.offsetTop}px`; layout(); };
+  if (window.visualViewport) { visualViewport.addEventListener("resize", fitBody); visualViewport.addEventListener("scroll", fitBody); }
+  addEventListener("resize", fitBody);
+  fitBody();
+  function setSize(w, h) { if (w > 0 && h > 0 && (size.w !== w || size.h !== h)) { size = { w, h }; layout(); } }
+  function title(head) {
+    $("what").innerHTML = "";
+    $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
+  }
+  let tipTimer = 0;
+  function tip(text, ms = 4000) { $("tip").textContent = text; $("tip").style.opacity = 1; clearTimeout(tipTimer); tipTimer = setTimeout(() => ($("tip").style.opacity = 0), ms); }
+
+  // ---- how the line is doing, shown small in the header ----
+  const pings = new Map();
+  let lag = null, shown = 0, rate = 0, pingNo = 0, isDirect = false, playing = false;
+  function meter() { $("meter").textContent = lag === null ? "" : `${isDirect ? (playing ? "直连视频" : "直连") : "中转"} · ${lag} ms · ${rate} 帧/秒`; }
+  setInterval(() => { rate = Math.round(shown / 2); shown = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
+
+  // ---- video, when the Mac is reached directly ----
+  function showVideo(on) {
+    if (playing === on) return;
+    playing = on;
+    box.classList.toggle("video", on);
+    if (!on) { whole = false; send({ t: "full" }); }
+    meter();
+  }
+  const perFrame = () => { shown++; if (!playing && video.videoWidth) showVideo(true); if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(perFrame); };
+  if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(perFrame);
+  else video.addEventListener("timeupdate", () => { shown += 8; if (!playing && video.videoWidth) showVideo(true); });
+  function attach(e) {
+    try { e.receiver.jitterBufferTarget = 0; } catch {}
+    try { e.receiver.playoutDelayHint = 0; } catch {}
+    video.srcObject = e.streams[0] || new MediaStream([e.track]);
+    video.play().catch(() => {});
+    e.track.onended = () => showVideo(false);
+    send({ t: "keyframe" });
+    setTimeout(() => { if (!playing) send({ t: "keyframe" }); }, 1500);
   }
 
-  const img = $("screen"), stage = $("stage"), pen = img.getContext("2d");
-  // The window at its own size, one point to one CSS pixel, shrunk only when the page is narrower.
-  // A small window is not blown up to fill the page; "放大" enlarges it.
-  let zoom = 1;
-  function layout() { img.style.width = `${Math.round(Math.min(stage.clientWidth, size.w) * zoom)}px`; }
-
-  // How the line is doing, shown small in the header.
-  const pings = new Map();
-  let lag = null, pictures = 0, rate = 0, pingNo = 0, isDirect = false;
-  function meter() { $("meter").textContent = lag === null ? "" : `${isDirect ? "直连" : "中转"} · 往返 ${lag} ms · ${rate} 张/秒`; }
-  setInterval(() => { rate = Math.round(pictures / 2); pictures = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
-
-  // Pictures are put up in the order the Mac made them: the first is the whole window, later
-  // ones only the part that changed, drawn over it.
+  // ---- pictures, when it is not: the whole window first, later only the part that changed ----
   let chain = Promise.resolve(), lastN = 0, whole = false;
   function show(data) { chain = chain.then(() => put(data)).catch(() => {}); }
   async function put(data) {
@@ -104,63 +170,79 @@
     if (head.closed) { over = true; return say(head.closed); }
     if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
     if (head.rtc) return introduce(head.rtc);
+    if (head.meta) { setSize(head.meta.w, head.meta.h); return title(head.meta); }
     if (!head.n || head.n <= lastN) return;   // one that came the slow way after a newer one
     lastN = head.n;
     const bitmap = await createImageBitmap(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
     const pw = head.pw || bitmap.width, ph = head.ph || bitmap.height;
     const all = !head.patch || (head.patch[0] === 0 && head.patch[1] === 0 && head.patch[2] === pw && head.patch[3] === ph);
-    if (img.width !== pw || img.height !== ph) { if (!all) { whole = false; return send({ t: "full" }); } img.width = pw; img.height = ph; }
+    if (canvas.width !== pw || canvas.height !== ph) { if (!all) { whole = false; return send({ t: "full" }); } canvas.width = pw; canvas.height = ph; }
     if (!all && !whole) return send({ t: "full" });   // a part with nothing under it
     if (all) whole = true;
     if (head.patch) pen.drawImage(bitmap, head.patch[0], head.patch[1]); else pen.drawImage(bitmap, 0, 0, pw, ph);
     bitmap.close();
-    pictures++;
+    if (!playing) shown++;
     send({ t: "ack", n: head.n });
-    if (size.w !== head.w || size.h !== head.h) { size = { w: head.w, h: head.h }; layout(); }
-    $("what").innerHTML = "";
-    $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
+    if (!playing) { setSize(head.w, head.h); title(head); }
   }
 
-  // The direct connection: offered to the Mac through the relay, sealed. Without it, or until it
-  // is up, everything goes through the relay.
+  // ---- the direct connection: asked for through the relay, sealed; the Mac offers ----
+  let tries = 0, steps = Promise.resolve();
   function introduce(rtc) {
-    if (!pc) return;
-    if (rtc.desc) pc.setRemoteDescription(rtc.desc).catch(() => {});
-    else if (rtc.cand) pc.addIceCandidate(rtc.cand).catch(() => {});
+    const mine = pc;
+    if (!mine) return;
+    steps = steps.then(async () => {
+      if (pc !== mine) return;
+      if (rtc.desc) {
+        await mine.setRemoteDescription(rtc.desc);
+        await mine.setLocalDescription(await mine.createAnswer());
+        await viaRelay({ t: "rtc", desc: { type: mine.localDescription.type, sdp: mine.localDescription.sdp } });
+      } else if (rtc.cand) await mine.addIceCandidate(rtc.cand);
+    }).catch(() => {});
   }
-  async function reach() {
+  function reach() {
     if (!window.RTCPeerConnection || over) return;
     try { pc && pc.close(); } catch {}
+    dc = null;
     const mine = pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"] }] });
-    const ch = mine.createDataChannel("h");
-    ch.binaryType = "arraybuffer";
-    let parts = [];
-    ch.onmessage = (m) => {
-      if (typeof m.data === "string") return;
-      const piece = new Uint8Array(m.data);
-      parts.push(piece.subarray(1));
-      if (piece[0] !== 1) return;
-      const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-      let at = 0; for (const p of parts) { all.set(p, at); at += p.length; }
-      parts = [];
-      show(all.buffer);
+    mine.ontrack = (e) => { if (pc === mine) attach(e); };
+    mine.ondatachannel = (ev) => {
+      const ch = ev.channel;
+      ch.binaryType = "arraybuffer";
+      let parts = [];
+      ch.onmessage = (m) => {
+        if (typeof m.data === "string") return;
+        const piece = new Uint8Array(m.data);
+        parts.push(piece.subarray(1));
+        if (piece[0] !== 1) return;
+        const all = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+        let at = 0; for (const p of parts) { all.set(p, at); at += p.length; }
+        parts = [];
+        show(all.buffer);
+      };
+      const ready = () => { if (pc === mine) { dc = ch; tries = 0; } };
+      if (ch.readyState === "open") ready(); else ch.onopen = ready;
+      ch.onclose = () => { if (dc === ch) lost(mine); };
     };
-    ch.onopen = () => { if (pc === mine) dc = ch; };
-    ch.onclose = () => { if (dc === ch) { dc = null; isDirect = false; send({ t: "full" }); } };
-    mine.onicecandidate = (e) => { if (e.candidate && ws && ws.readyState === 1) seal({ t: "rtc", cand: e.candidate.toJSON() }).then((b) => ws && ws.readyState === 1 && ws.send(b)); };
-    mine.onconnectionstatechange = () => { if (mine.connectionState === "failed" && pc === mine) { dc = null; isDirect = false; } };
-    await mine.setLocalDescription(await mine.createOffer());
-    const out = await seal({ t: "rtc", desc: { type: mine.localDescription.type, sdp: mine.localDescription.sdp } });
-    if (ws && ws.readyState === 1) ws.send(out);
+    mine.onicecandidate = (e) => { if (e.candidate) viaRelay({ t: "rtc", cand: e.candidate.toJSON() }); };
+    mine.onconnectionstatechange = () => { if (mine.connectionState === "failed" && pc === mine) lost(mine); };
+    viaRelay({ t: "rtc", hello: true });
+  }
+  function lost(mine) {
+    if (pc !== mine) return;
+    dc = null; isDirect = false; pc = null;
+    try { mine.close(); } catch {}
+    showVideo(false);
+    send({ t: "full" });
+    if (++tries <= 3) setTimeout(() => { if (!pc && ws && ws.readyState === 1) reach(); }, 2000 * tries);
   }
 
-  // The relay: one connection, kept open. It introduces the two ends and carries everything
-  // whenever they cannot reach each other.
+  // ---- the relay: one connection, kept open. It introduces the two ends and carries everything whenever they cannot reach each other ----
   function frames() {
     if (over) return;
     const w = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/guest?c=${guest}`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { ws = w; failures = 0; reach().catch(() => {}); };
+    w.onopen = () => { ws = w; failures = 0; if (!dc) reach(); };
     w.onmessage = (m) => { if (typeof m.data !== "string") show(m.data); };
     w.onclose = (e) => {
       if (ws === w) ws = null;
@@ -173,50 +255,179 @@
     };
   }
 
-  // Where on the remote window a point on the picture is.
-  const at = (e) => { const r = img.getBoundingClientRect(); return [Math.round((e.clientX - r.left) / r.width * size.w), Math.round((e.clientY - r.top) / r.height * size.h)]; };
-  let down = null, dragMode = false;
-  img.addEventListener("pointerdown", (e) => { down = { p: at(e), x: e.clientX, y: e.clientY, t: Date.now(), right: e.button === 2 }; if (dragMode) img.setPointerCapture(e.pointerId); });
-  img.addEventListener("pointercancel", () => { down = null; });
-  img.addEventListener("pointerup", (e) => {
-    if (!down) return;
-    const p = at(e), moved = Math.hypot(e.clientX - down.x, e.clientY - down.y), held = Date.now() - down.t;
-    last = p;
-    if (moved > 10) { if (dragMode) send({ t: "drag", x: down.p[0], y: down.p[1], x2: p[0], y2: p[1] }); }
-    else send({ t: "click", x: p[0], y: p[1], right: down.right || held > 600 });
-    down = null;
+  // ---- the pointer ----
+  // Where on the remote window a point of the page is, in the window's own points.
+  const at = (e) => { const r = box.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) / r.width * size.w), y: Math.round((e.clientY - r.top) / r.height * size.h) }; };
+  const inside = (p) => p.x >= 0 && p.y >= 0 && p.x <= size.w && p.y <= size.h;
+  const clamp = (p) => ({ x: Math.max(0, Math.min(size.w, p.x)), y: Math.max(0, Math.min(size.h, p.y)) });
+  const mouse = (phase, p, more = {}) => send({ t: "mouse", phase, x: p.x, y: p.y, ...more });
+  // The second and third press in one place, quickly, are a double and a triple click.
+  let lastPress = { t: 0, x: 0, y: 0, n: 0 };
+  function presses(e) {
+    const now = performance.now(), near = Math.hypot(e.clientX - lastPress.x, e.clientY - lastPress.y) < (e.pointerType === "mouse" ? 5 : 24);
+    lastPress = { t: now, x: e.clientX, y: e.clientY, n: now - lastPress.t < 400 && near ? Math.min(3, lastPress.n + 1) : 1 };
+    return lastPress.n;
+  }
+  // The pointer on the move is sent once per screen refresh, the latest place only.
+  let moving = null;
+  function move(p) { if (!moving) requestAnimationFrame(() => { const m = moving; moving = null; if (m) mouse("move", m); }); moving = p; }
+  const moveNow = () => { const m = moving; moving = null; if (m) mouse("move", m); };
+  // Scrolling adds up and is sent in whole points a few dozen times a second.
+  let roll = null;
+  function scrollBy(p, dx, dy) {
+    if (!roll) { roll = { p, dx: 0, dy: 0 }; setTimeout(() => { const r = roll; roll = null; const x = Math.trunc(r.dx), y = Math.trunc(r.dy); if (x || y) send({ t: "scroll", x: r.p.x, y: r.p.y, dx: x, dy: y, pixels: true }); }, 30); }
+    roll.dx += dx; roll.dy += dy;
+  }
+  const placeKeys = (e) => { const r = stage.getBoundingClientRect(); keys.style.left = `${Math.max(4, Math.min(r.width - 160, e.clientX - r.left))}px`; keys.style.top = `${Math.max(4, Math.min(r.height - 32, e.clientY - r.top + 14))}px`; };
+
+  // A mouse: the button goes down, moves and comes up over there as it does here.
+  let button = null;
+  // Fingers: a tap is a click, a finger moving scrolls what is under it, a finger held still for
+  // a moment and then moved drags (held and let go: a right click), two fingers enlarge and move the picture.
+  const fingers = new Map();
+  let touch = null, glide = 0;
+  stage.addEventListener("pointerdown", (e) => {
+    if (over) return;
+    video.paused && video.srcObject && video.play().catch(() => {});
+    if (e.pointerType !== "touch") {
+      e.preventDefault();
+      keys.focus({ preventScroll: true });
+      const p = at(e);
+      if (!inside(p) || button) return;
+      placeKeys(e);
+      button = { id: e.pointerId, right: e.button === 2 };
+      stage.setPointerCapture(e.pointerId);
+      moving = null;
+      mouse("down", p, { right: button.right, count: presses(e) });
+      return;
+    }
+    cancelAnimationFrame(glide);
+    fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    stage.setPointerCapture(e.pointerId);
+    if (fingers.size === 1) {
+      const p = at(e);
+      touch = { mode: inside(p) ? "tap" : "none", start: p, x: e.clientX, y: e.clientY, t: performance.now(), vx: 0, vy: 0, last: p };
+      const mine = touch;
+      touch.timer = setTimeout(() => { if (touch === mine && touch.mode === "tap") { touch.mode = "press"; navigator.vibrate && navigator.vibrate(12); } }, 420);
+    } else if (touch) {
+      clearTimeout(touch.timer);
+      if (touch.mode === "drag") mouse("up", touch.last);
+      const [a, b] = [...fingers.values()];
+      touch.mode = "pinch";
+      touch.gap = Math.hypot(a.x - b.x, a.y - b.y); touch.mx = (a.x + b.x) / 2; touch.my = (a.y + b.y) / 2;
+    }
   });
-  img.addEventListener("contextmenu", (e) => e.preventDefault());
-  img.addEventListener("dblclick", (e) => { const p = at(e); send({ t: "click", x: p[0], y: p[1], count: 2 }); });
-  // A turn of the wheel is dozens of events; they are added up and sent a few times a second,
-  // so the window is not still working through them after the hand has stopped.
-  let wheel = null;
+  stage.addEventListener("pointermove", (e) => {
+    if (over) return;
+    if (e.pointerType !== "touch") { const p = at(e); if (button ? button.id === e.pointerId : inside(p)) move(clamp(p)); return; }
+    const f = fingers.get(e.pointerId);
+    if (!f || !touch) return;
+    const dx = e.clientX - f.x, dy = e.clientY - f.y;
+    f.x = e.clientX; f.y = e.clientY;
+    if (touch.mode === "pinch") {
+      if (fingers.size < 2) return;
+      const [a, b] = [...fingers.values()];
+      const gap = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      view.x += mx - touch.mx; view.y += my - touch.my;
+      zoomAt(mx, my, gap / Math.max(1, touch.gap));
+      touch.gap = gap; touch.mx = mx; touch.my = my;
+      return;
+    }
+    const far = Math.hypot(e.clientX - touch.x, e.clientY - touch.y) > 9;
+    if (touch.mode === "tap" && far) { clearTimeout(touch.timer); touch.mode = "scroll"; }
+    else if (touch.mode === "press" && far) { touch.mode = "drag"; mouse("down", touch.start, { count: 1 }); }
+    if (touch.mode === "scroll") { scrollBy(touch.start, -dx / scale, -dy / scale); touch.vx = touch.vx * 0.6 + dx * 0.4; touch.vy = touch.vy * 0.6 + dy * 0.4; touch.moved = performance.now(); }
+    else if (touch.mode === "drag") { touch.last = clamp(at(e)); move(touch.last); }
+  });
+  const release = (e) => {
+    if (e.pointerType !== "touch") {
+      if (!button || button.id !== e.pointerId) return;
+      moveNow();
+      mouse("up", clamp(at(e)), { right: button.right, count: lastPress.n });
+      button = null;
+      return;
+    }
+    if (!fingers.delete(e.pointerId) || !touch) return;
+    if (fingers.size) return;   // the last finger to leave ends the gesture
+    const t = touch; touch = null;
+    clearTimeout(t.timer);
+    if (e.type === "pointercancel") { if (t.mode === "drag") mouse("up", t.last); return; }
+    if (t.mode === "tap") { const n = presses(e); placeKeys(e); mouse("down", t.start, { count: n }); mouse("up", t.start, { count: n }); }
+    else if (t.mode === "press") { mouse("down", t.start, { right: true, count: 1 }); mouse("up", t.start, { right: true, count: 1 }); }
+    else if (t.mode === "drag") { moveNow(); mouse("up", t.last); }
+    else if (t.mode === "scroll" && performance.now() - (t.moved || 0) < 80 && Math.hypot(t.vx, t.vy) > 4) {
+      // Let go while moving, the content keeps going and slows down.
+      let vx = t.vx, vy = t.vy;
+      const step = () => { vx *= 0.95; vy *= 0.95; if (Math.hypot(vx, vy) < 0.6 || over) return; scrollBy(t.start, -vx / scale, -vy / scale); glide = requestAnimationFrame(step); };
+      glide = requestAnimationFrame(step);
+    }
+  };
+  stage.addEventListener("pointerup", release);
+  stage.addEventListener("pointercancel", release);
+  stage.addEventListener("contextmenu", (e) => e.preventDefault());
+  // The wheel or two fingers on a trackpad scroll over there; pinching the trackpad (or the wheel with ctrl or cmd) enlarges the picture here.
   stage.addEventListener("wheel", (e) => {
-    if (e.ctrlKey) return;
     e.preventDefault();
-    if (!wheel) { wheel = { p: at(e), dx: 0, dy: 0 }; setTimeout(() => { const w = wheel; wheel = null; const lines = (v) => Math.sign(v) * Math.min(30, Math.ceil(Math.abs(v) / 40)); if (lines(w.dx) || lines(w.dy)) send({ t: "scroll", x: w.p[0], y: w.p[1], dx: lines(w.dx), dy: lines(w.dy) }); }, 60); }
-    wheel.dx += e.deltaX; wheel.dy += e.deltaY;
+    if (e.ctrlKey || e.metaKey) return zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY / 120));
+    const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1, p = at(e);
+    if (inside(p)) scrollBy(p, e.deltaX * unit, e.deltaY * unit);
   }, { passive: false });
 
-  const text = $("text");
-  const flush = () => { if (text.value) { send({ t: "type", text: text.value }); text.value = ""; } };
-  $("sendtext").onclick = flush;
-  text.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); if (text.value) flush(); else send({ t: "key", combo: "return" }); } });
-  for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => { flush(); send({ t: "key", combo: b.dataset.key }); };
-  for (const b of document.querySelectorAll("[data-scroll]")) b.onclick = () => send({ t: "scroll", x: (last || [size.w / 2])[0], y: (last || [0, size.h / 2])[1], dy: Number(b.dataset.scroll), dx: 0 });
-  // A physical keyboard, when the text box is not in use: keys go straight to the window.
-  const NAMED = { Enter: "return", Backspace: "delete", Tab: "tab", Escape: "escape", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", " ": "space" };
+  // ---- the keyboard ----
+  // Typing lands in an unseen text box and goes on from there, so input methods (拼音, 手写,
+  // dictation, paste) work as they do anywhere. One unseen character is kept in the box so that
+  // an on-screen keyboard's delete key has something to delete and can be noticed.
+  const HOLD = "​";
+  let composing = false;
+  const rest = () => { keys.value = HOLD; try { keys.setSelectionRange(1, 1); } catch {} };
+  rest();
+  function typed() {
+    if (composing) return;
+    const v = keys.value;
+    if (v === HOLD) return;
+    if (!v.includes(HOLD) && v.length === 0) send({ t: "key", combo: "delete" });
+    else {
+      const parts = v.split(HOLD).join("").split("\n");
+      parts.forEach((text, i) => { if (i) send({ t: "key", combo: "return" }); if (text) send({ t: "type", text }); });
+    }
+    rest();
+  }
+  keys.addEventListener("compositionstart", () => { composing = true; keys.classList.add("composing"); });
+  keys.addEventListener("compositionend", () => { composing = false; keys.classList.remove("composing"); setTimeout(typed, 0); });
+  keys.addEventListener("input", typed);
+  keys.addEventListener("blur", () => { composing = false; keys.classList.remove("composing"); rest(); $("kb").classList.remove("on"); });
+  keys.addEventListener("focus", () => { rest(); $("kb").classList.add("on"); });
+  const NAMED = { Enter: "return", Backspace: "delete", Delete: "forwarddelete", Tab: "tab", Escape: "escape", ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right", Home: "home", End: "end", PageUp: "pageup", PageDown: "pagedown" };
+  const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
   document.addEventListener("keydown", (e) => {
-    if (document.activeElement === text || e.isComposing) return;
-    const mods = [e.metaKey && "cmd", e.ctrlKey && "ctrl", e.altKey && "alt"].filter(Boolean);
-    if (NAMED[e.key]) { e.preventDefault(); send({ t: "key", combo: [...mods, e.shiftKey && "shift", NAMED[e.key]].filter(Boolean).join("+") }); }
-    else if (e.key.length === 1) { e.preventDefault(); if (mods.length) send({ t: "key", combo: [...mods, e.shiftKey && "shift", e.key.toLowerCase()].filter(Boolean).join("+") }); else send({ t: "type", text: e.key }); }
+    if (over || e.isComposing || composing || e.keyCode === 229) return;
+    if (document.activeElement !== keys && e.target.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;
+    // On a keyboard without a command key, ctrl stands in for it.
+    const mods = [(e.metaKey || (!isMac && e.ctrlKey)) && "cmd", isMac && e.ctrlKey && "ctrl", e.altKey && "alt"].filter(Boolean);
+    const withShift = (name) => [...mods, e.shiftKey && "shift", name].filter(Boolean).join("+");
+    if (NAMED[e.key]) { e.preventDefault(); return send({ t: "key", combo: withShift(NAMED[e.key]) }); }
+    if (e.key.length !== 1) return;
+    if (mods.includes("cmd") || mods.includes("ctrl")) {
+      const letter = e.key.toLowerCase();
+      if (letter === "v" && !e.shiftKey && !e.altKey) { if (document.activeElement !== keys) keys.focus({ preventScroll: true }); return; }   // this device's clipboard is pasted, below
+      if (letter === "r" && mods.length === 1 && !e.shiftKey) return;   // reloading this page stays possible
+      e.preventDefault();
+      return send({ t: "key", combo: withShift(letter) });
+    }
+    if (document.activeElement !== keys) { e.preventDefault(); send({ t: "type", text: e.key }); if (!touchy) keys.focus({ preventScroll: true }); }
   });
+  // Pasting types what is on this device's clipboard into the window over there.
+  keys.addEventListener("paste", (e) => { e.preventDefault(); const text = (e.clipboardData || window.clipboardData)?.getData("text") || ""; if (text) send({ t: "type", text: text.slice(0, 2000) }); });
 
-  $("dragmode").onclick = () => { dragMode = !dragMode; $("dragmode").classList.toggle("on", dragMode); stage.classList.toggle("drag", dragMode); };
-  $("zoom").onclick = () => { zoom = zoom >= 3 ? 1 : zoom + 1; layout(); $("zoom").textContent = zoom === 1 ? "放大" : `${zoom}×`; };
-  addEventListener("resize", layout);
+  // The buttons of the bar shown on phones and tablets. They do not take the keyboard away.
+  for (const b of document.querySelectorAll("footer button")) b.addEventListener("pointerdown", (e) => e.preventDefault());
+  for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => send({ t: "key", combo: b.dataset.key });
+  $("kb").onclick = () => { if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true }); };
+  $("paste").onclick = async () => { try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板：请先点“键盘”，再用键盘上的粘贴"); } };
+  $("fit").onclick = () => { view.z = 1; layout(); };
   $("done").onclick = async () => { await send({ t: "done" }); over = true; say("已经交还给助理，可以关掉这个页面。"); };
+  if (touchy) tip("点一下＝点击 · 滑动＝滚动 · 长按再拖＝拖动 · 双指＝缩放", 6000);
+  else keys.focus({ preventScroll: true });
   frames();
 })();
 </script>

@@ -131,21 +131,29 @@ passes their taps and typing on to it; a "done" button gives it back.
 - The Mac and the owner's browser both connect out to the relay (`relay/handoff-relay.mjs`: one
   Node process, no packages, a WebSocket each way, behind any reverse proxy that holds the
   certificate). The Mac opens no port.
-- Through the relay the two set up a direct connection (a WebRTC data channel) and use it when it
-  works: on the same network, or through most home routers. Then the relay carries only the
-  introduction. When it does not work, everything goes through the relay, as fast as the
-  relay's line allows. Direct connections need the optional package `node-datachannel`
-  (`npm install`); `handoff.stun` in config.json lists the STUN servers.
-- Pictures and input are sealed with a key that exists on the Mac and in the part of the link after
+- Through the relay the two set up a direct connection (WebRTC) and use it when it works: on the
+  same network, or through most home routers. Then the relay carries only the introduction.
+  Direct connections need the optional package `node-datachannel` (`npm install`);
+  `handoff.stun` in config.json lists the STUN servers.
+- Over a direct connection a window of the Mac is video: Miu Desk captures it with
+  ScreenCaptureKit (the window's rectangle, with every window of the same app in it, so its
+  sheets and menus show), the Mac's hardware encoder makes H.264 of it, and the browser plays
+  it in a `<video>`. Input travels on a data channel beside it.
+- Without a direct connection, and for a browser tab, it is pictures: the whole window once,
+  then only the part that changed, the next one only after the browser has shown the last.
+  Through the relay that is as fast as the relay's line allows.
+- Pictures, input and the introduction are sealed with a key that exists on the Mac and in the part of the link after
   `#`, which browsers do not send to servers. The relay passes on what it cannot read.
 - A link is for one window, works in the first browser that opens it, and ends after 15 minutes, on
   "done", or when the agent takes the window back.
 - What the owner types goes to the window as key events and is not logged or returned to the
   agent. A password field does not refuse the owner.
 - Whoever has the whole link can operate that window until it ends. There is no second check yet.
-- It is pictures, not video: the whole window once, then only the part that changed, and the
-  next one only after the browser has shown the last, so a slow line shows fewer pictures and
-  not older ones. The page's header shows which way it is connected and the round-trip time.
+- On the page a mouse works as it does on the Mac (press, move, release, wheel), and typing goes
+  through the browser's own text input, so input methods and paste work. On a touch screen a tap
+  clicks, a moving finger scrolls, a finger held still and then moved drags (held and released:
+  a right click), and two fingers enlarge the picture. The header shows which way it is
+  connected, the round-trip time and the frames per second.
 
 ## Limits, said plainly
 

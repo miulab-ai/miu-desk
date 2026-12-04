@@ -26,7 +26,10 @@ import AppKit
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import CoreMedia
 import ImageIO
+import ScreenCaptureKit
+import VideoToolbox
 
 let maxFrameWidth = 1600.0
 let maxElements = 600
@@ -669,7 +672,8 @@ func scroll(_ req: [String: Any]) throws -> [String: Any] {
     let dx = Int32((req["dx"] as? Int) ?? 0)
     try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
     // Positive dy moves towards the end of the content, positive dx towards its right edge.
-    let wheel = CGEvent(scrollWheelEvent2Source: source, units: .line, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
+    // In lines, or with pixels: true in screen points (a finger moving the content under it).
+    let wheel = CGEvent(scrollWheelEvent2Source: source, units: (req["pixels"] as? Bool) == true ? .pixel : .line, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
     wheel?.location = p
     try post(wheel)
     return ["ok": true, "how": "wheel events, \(how)"]
@@ -805,6 +809,7 @@ func handle(_ req: [String: Any]) -> [String: Any] {
         case "key": return try key(req)
         case "scroll": return try scroll(req)
         case "drag": return try drag(req)
+        case "mouse": return try mouse(req)
         case "action": return try action(req)
         case "menu": return try menu(req)
         case "launch": return try launch(req)
@@ -855,6 +860,7 @@ func serve(_ path: String) -> Never {
             var req = obj
             for k in ["x", "y", "x2", "y2"] { if let n = obj[k] as? NSNumber { req[k] = n.doubleValue } }
             for k in ["count", "dy", "dx", "window", "index"] { if let n = obj[k] as? NSNumber { req[k] = n.intValue } }
+            if (req["cmd"] as? String) == "cast" { startCast(req, c); continue }   // this connection stays open and carries video
             reply = autoreleasepool { handle(req) }
         } else {
             reply = ["ok": false, "error": "request is not a JSON object"]
@@ -864,6 +870,265 @@ func serve(_ path: String) -> Never {
         out.withUnsafeBytes { _ = write(c, $0.baseAddress, out.count) }
         close(c)
     }
+}
+
+// MARK: - live video of a window (for a hand-off)
+
+// A window as video: ScreenCaptureKit hands over frames as the window changes, the hardware
+// encoder turns them into H.264, and the result is written to the connection that asked, for as
+// long as it stays open. The picture is the bound window's rectangle with every window of the
+// same app drawn in it, so a sheet, a menu or a pop-up of that app shows too; no other app's
+// windows do, even ones lying on top.
+//
+// What is written, repeatedly: 4 bytes of length (big-endian, counting what follows), 1 byte of
+// kind, then the payload.
+//   M  JSON: { w, h (the size clicks are measured in), pixelW, pixelH, app, title }, at the start and when it changes
+//   V  1 byte (1 = key frame), 8 bytes of time in microseconds, then one frame as Annex-B H.264
+//   E  JSON: { error }, then the connection closes
+// What is read: the byte "k" asks for a key frame; closing the connection ends the video.
+var casters: [Int32: Caster] = [:]
+let castersLock = NSLock()
+
+final class Caster: NSObject, SCStreamOutput, SCStreamDelegate {
+    let windowID: Int, fd: Int32, fps: Int, bitrate: Int
+    let queue = DispatchQueue(label: "org.miu.desk.cast")
+    let out = DispatchQueue(label: "org.miu.desk.cast.out")
+    var stream: SCStream?
+    var session: VTCompressionSession?
+    var encW = 0, encH = 0
+    var bounds = CGRect.null
+    var members: [Int] = []
+    var lastBuffer: CVPixelBuffer?
+    var wantKey = true
+    var lastKey = 0.0
+    var stopped = false
+    var refreshing = false
+    var timer: DispatchSourceTimer?
+
+    init(window: Int, fd: Int32, fps: Int, bitrate: Int) {
+        self.windowID = window; self.fd = fd; self.fps = fps; self.bitrate = bitrate
+    }
+
+    func send(_ kind: UInt8, _ payload: Data) {
+        out.async { [self] in
+            if stopped { return }
+            var all = Data()
+            var n = UInt32(payload.count + 1).bigEndian
+            withUnsafeBytes(of: &n) { all.append(contentsOf: $0) }
+            all.append(kind)
+            all.append(payload)
+            let ok = all.withUnsafeBytes { p -> Bool in
+                var off = 0
+                while off < all.count { let r = write(fd, p.baseAddress! + off, all.count - off); if r <= 0 { return false }; off += r }
+                return true
+            }
+            if !ok { stop() }
+        }
+    }
+
+    func fail(_ message: String) {
+        send(69, (try? JSONSerialization.data(withJSONObject: ["error": message])) ?? Data())
+        out.async { [self] in stop() }
+    }
+
+    func stop() {
+        castersLock.lock(); let mine = casters[fd] === self; if mine { casters[fd] = nil }; castersLock.unlock()
+        if stopped { return }
+        stopped = true
+        timer?.cancel()
+        stream?.stopCapture { _ in }
+        if let session { VTCompressionSessionInvalidate(session) }
+        close(fd)
+    }
+
+    func start() {
+        Thread { [self] in   // the other end's requests
+            var b = [UInt8](repeating: 0, count: 1)
+            while read(fd, &b, 1) > 0 {
+                if b[0] == 107 { queue.async { [self] in wantKey = true; if let l = lastBuffer { encode(l) } } }
+            }
+            out.async { [self] in stop() }
+        }.start()
+        queue.async { [self] in refresh() }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.5, repeating: 0.4)
+        t.setEventHandler { [self] in
+            if stopped || refreshing { return }
+            let all = windows()
+            guard let w = all.first(where: { $0.id == windowID }) else { fail("the window is closed"); return }
+            let ids = all.filter { $0.pid == w.pid }.map { $0.id }.sorted()
+            if w.bounds != bounds || ids != members { refresh() }
+        }
+        t.resume()
+        timer = t
+    }
+
+    // Aims the capture at the window as it is now: where it is, how large, and which windows of its app exist.
+    func refresh() {
+        refreshing = true
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [self] content, error in
+            queue.async { [self] in
+                defer { refreshing = false }
+                if stopped { return }
+                guard let content else { fail("could not list windows: \(error?.localizedDescription ?? "?")"); return }
+                guard let target = content.windows.first(where: { Int($0.windowID) == windowID }), let pid = target.owningApplication?.processID else { fail("the window is closed"); return }
+                guard let display = content.displays.first(where: { $0.frame.intersects(target.frame) }) ?? content.displays.first else { fail("no display"); return }
+                let mine = content.windows.filter { $0.owningApplication?.processID == pid }
+                let b = target.frame
+                let density = CGDisplayCopyDisplayMode(display.displayID).map { Double($0.pixelWidth) / Double(max(1, $0.width)) } ?? 2
+                let scale = min(density, 2560.0 / Double(max(b.width, b.height)))
+                let pw = max(2, Int(Double(b.width) * scale) / 2 * 2), ph = max(2, Int(Double(b.height) * scale) / 2 * 2)
+                let cfg = SCStreamConfiguration()
+                cfg.sourceRect = CGRect(x: b.minX - display.frame.minX, y: b.minY - display.frame.minY, width: b.width, height: b.height)
+                cfg.width = pw; cfg.height = ph
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                cfg.showsCursor = true
+                cfg.queueDepth = 4
+                let filter = SCContentFilter(display: display, including: mine)
+                bounds = b
+                members = mine.map { Int($0.windowID) }.sorted()
+                if let all = Optional(windows()), let w = all.first(where: { $0.id == windowID }) {
+                    bounds = w.bounds
+                    members = all.filter { $0.pid == w.pid }.map { $0.id }.sorted()
+                    let f = frame(of: w)
+                    let meta: [String: Any] = ["w": f.w, "h": f.h, "pixelW": pw, "pixelH": ph, "app": w.app, "title": w.title]
+                    send(77, (try? JSONSerialization.data(withJSONObject: meta)) ?? Data())
+                }
+                if let stream {
+                    stream.updateContentFilter(filter) { _ in }
+                    stream.updateConfiguration(cfg) { _ in }
+                    wantKey = true
+                } else {
+                    let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+                    do { try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue) } catch { fail("could not start the video: \(error.localizedDescription)"); return }
+                    stream = s
+                    s.startCapture { [self] err in if let err { fail("could not start the video: \(err.localizedDescription)") } }
+                }
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) { fail("the video stopped: \(error.localizedDescription)") }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, !stopped, sb.isValid, let px = CMSampleBufferGetImageBuffer(sb) else { return }
+        if let info = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let raw = info.first?[.status] as? Int, let status = SCFrameStatus(rawValue: raw), status != .complete { return }
+        lastBuffer = px
+        encode(px)
+    }
+
+    func makeSession(_ w: Int, _ h: Int) {
+        if let session { VTCompressionSessionInvalidate(session) }
+        session = nil
+        var s: VTCompressionSession?
+        let lowLatency = [kVTVideoEncoderSpecification_EnableLowLatencyRateControl: true] as CFDictionary
+        if VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_H264, encoderSpecification: lowLatency, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) != noErr || s == nil {
+            VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_H264, encoderSpecification: nil, imageBufferAttributes: nil, compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s)
+        }
+        guard let s else { return }
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_AverageBitRate, value: bitrate as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: fps as CFNumber)
+        VTSessionSetProperty(s, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 100_000 as CFNumber)
+        VTCompressionSessionPrepareToEncodeFrames(s)
+        session = s; encW = w; encH = h; wantKey = true
+    }
+
+    func encode(_ px: CVPixelBuffer) {
+        let w = CVPixelBufferGetWidth(px), h = CVPixelBufferGetHeight(px)
+        if session == nil || w != encW || h != encH { makeSession(w, h) }
+        guard let session else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        var props: CFDictionary?
+        if wantKey || now - lastKey > 3 { props = [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary; wantKey = false; lastKey = now }
+        let pts = CMTime(value: CMTimeValue(now * 1_000_000), timescale: 1_000_000)
+        VTCompressionSessionEncodeFrame(session, imageBuffer: px, presentationTimeStamp: pts, duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [weak self] status, _, sample in
+            guard status == noErr, let sample, let self else { return }
+            self.emit(sample)
+        }
+    }
+
+    // The encoder's frame (each unit led by its length) as Annex-B (each led by a start code), with
+    // the parameter sets in front of a key frame so that a viewer can start there.
+    func emit(_ s: CMSampleBuffer) {
+        guard let block = CMSampleBufferGetDataBuffer(s), let fmt = CMSampleBufferGetFormatDescription(s) else { return }
+        var key = true
+        if let a = CMSampleBufferGetSampleAttachmentsArray(s, createIfNecessary: false) as? [[CFString: Any]], let notSync = a.first?[kCMSampleAttachmentKey_NotSync] as? Bool { key = !notSync }
+        var data = Data([key ? 1 : 0])
+        var pts = UInt64(max(0, CMSampleBufferGetPresentationTimeStamp(s).seconds * 1_000_000)).bigEndian
+        withUnsafeBytes(of: &pts) { data.append(contentsOf: $0) }
+        let start: [UInt8] = [0, 0, 0, 1]
+        if key {
+            var count = 0
+            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &count, nalUnitHeaderLengthOut: nil)
+            for i in 0..<count {
+                var p: UnsafePointer<UInt8>?
+                var n = 0
+                if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &p, parameterSetSizeOut: &n, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr, let p {
+                    data.append(contentsOf: start); data.append(p, count: n)
+                }
+            }
+        }
+        var bytes = [UInt8](repeating: 0, count: CMBlockBufferGetDataLength(block))
+        guard CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: bytes.count, destination: &bytes) == kCMBlockBufferNoErr else { return }
+        var off = 0
+        while off + 4 <= bytes.count {
+            let len = Int(bytes[off]) << 24 | Int(bytes[off + 1]) << 16 | Int(bytes[off + 2]) << 8 | Int(bytes[off + 3])
+            off += 4
+            if len <= 0 || off + len > bytes.count { break }
+            data.append(contentsOf: start); data.append(contentsOf: bytes[off..<(off + len)])
+            off += len
+        }
+        send(86, data)
+    }
+}
+
+/// Starts the video of a window on connection `fd`, which stays open; see Caster.
+func startCast(_ req: [String: Any], _ fd: Int32) {
+    let caster = Caster(window: (req["window"] as? Int) ?? 0, fd: fd,
+                        fps: max(5, min(60, (req["fps"] as? NSNumber)?.intValue ?? 30)),
+                        bitrate: max(300_000, min(20_000_000, (req["bitrate"] as? NSNumber)?.intValue ?? 4_000_000)))
+    castersLock.lock(); casters[fd] = caster; castersLock.unlock()
+    if !CGPreflightScreenCaptureAccess() { caster.fail("Screen Recording is not granted to MiuDesk"); return }
+    if (try? findWindow(caster.windowID)) == nil || caster.windowID == 0 { caster.fail("no such window on screen"); return }
+    if let w = try? findWindow(caster.windowID), (try? guardApp(w.pid)) == nil { caster.fail("that app is off limits"); return }
+    caster.start()
+}
+
+// The pointer in three steps, for an owner's hand on a mouse or a finger: the button goes down,
+// the pointer moves (dragging while it is down), the button comes up.
+var buttonDown = false
+
+func mouse(_ req: [String: Any]) throws -> [String: Any] {
+    try needAX()
+    let w = try findWindow((req["window"] as? Int) ?? 0)
+    guard let x = req["x"] as? Double, let y = req["y"] as? Double, let phase = req["phase"] as? String else { throw Fail(message: "mouse needs phase (down, move, up), x and y") }
+    let p = screenPoint(w, x, y)
+    let right = (req["button"] as? String) == "right"
+    let count = Int64(max(1, min(3, (req["count"] as? Int) ?? 1)))
+    switch phase {
+    case "down":
+        try guardTarget(w, at: p)
+        _ = aim(w, req)
+        try post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
+        let e = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseDown : .leftMouseDown, mouseCursorPosition: p, mouseButton: right ? .right : .left)
+        e?.setIntegerValueField(.mouseEventClickState, value: count)
+        try post(e)
+        buttonDown = !right
+    case "move":
+        try post(CGEvent(mouseEventSource: source, mouseType: buttonDown ? .leftMouseDragged : .mouseMoved, mouseCursorPosition: p, mouseButton: .left))
+    case "up":
+        let e = CGEvent(mouseEventSource: source, mouseType: right ? .rightMouseUp : .leftMouseUp, mouseCursorPosition: p, mouseButton: right ? .right : .left)
+        e?.setIntegerValueField(.mouseEventClickState, value: count)
+        try post(e)
+        buttonDown = false
+    default: throw Fail(message: "mouse phase is down, move or up")
+    }
+    return ["ok": true, "how": "pointer \(phase)"]
 }
 
 // MARK: - main

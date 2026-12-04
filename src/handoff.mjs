@@ -2,23 +2,29 @@
 // their browser and passes their clicks and typing back to it.
 //
 // Three parties. This file is the host: a small process on the Mac, started by handOff() and
-// stopped by takeBack(). It takes pictures of the window through Miu Desk and sends the owner's
-// input back to Miu Desk (needs Node 22 or newer, for its WebSocket).
+// stopped by takeBack(). It gets the window from Miu Desk and sends the owner's input back to
+// Miu Desk (needs Node 22 or newer, for its WebSocket).
 //
-// Pictures and input go straight between the Mac and the owner's browser when the two can reach
-// each other (a WebRTC data channel: on the same network, or through most home routers); the
-// relay then only introduces them. When they cannot, everything goes through the relay, which
-// is slower. Direct connections need the optional package node-datachannel. The relay (relay/handoff-relay.mjs, on a machine both sides can reach)
-// passes messages between the host and the owner's browser. Both connect out to it, so the Mac
-// opens no port. Everything is sealed with a key that exists only here and in the part of the
-// link after #, which a browser does not send to any server: the relay sees neither the
-// pictures nor what is typed.
+// The window and the input go straight between the Mac and the owner's browser when the two can
+// reach each other (WebRTC: on the same network, or through most home routers); the relay then
+// only introduces them. A window of the Mac then goes as video (H.264 from the Mac's hardware
+// encoder, played by the browser's <video>), and input on a data channel beside it. When the two
+// cannot reach each other, or for a browser tab, the window goes as pictures (the whole of it,
+// then the parts that change), through the relay if need be, which is slower. Direct connections
+// need the optional package node-datachannel.
+//
+// The relay (relay/handoff-relay.mjs, on a machine both sides can reach) passes messages between
+// the host and the owner's browser. Both connect out to it, so the Mac opens no port. Everything
+// is sealed with a key that exists only here and in the part of the link after #, which a
+// browser does not send to any server: the relay sees neither the window nor what is typed. The
+// video is encrypted by WebRTC between the two ends, whose fingerprints cross the relay sealed.
 //
 // What the owner types goes to the window as key events. It is not printed, logged or returned,
 // so it never reaches the agent.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HOME, RUN, DESK_SOCK, HOLDER, EGO, chord, readJson, rpc } from "./base.mjs";
@@ -141,7 +147,7 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     look: async () => { const r = await tab(`const i = await page.info(); await page.screenshot({ path: A.shot }); return { frameW: i.w, frameH: i.h, title: i.title };`); return r; },
     click: (e) => tab(`await page.mouse.click(A.x, A.y, A.opts);`, { x: e.x, y: e.y, opts: { ...(e.right ? { button: "right" } : {}), ...(e.count > 1 ? { clickCount: 2 } : {}) } }),
     drag: (e) => tab(`await page.mouse.move(A.x, A.y); await page.mouse.down(); for (let i = 1; i <= 12; i++) await page.mouse.move(A.x + (A.x2 - A.x) * i / 12, A.y + (A.y2 - A.y) * i / 12); await page.mouse.up();`, e),
-    scroll: (e) => tab(`await page.mouse.move(A.x, A.y); await page.mouse.wheel(A.dx * 60, A.dy * 60);`, e),
+    scroll: (e) => tab(`await page.mouse.move(A.x, A.y); await page.mouse.wheel(A.dx * A.unit, A.dy * A.unit);`, { ...e, unit: e.pixels ? 1 : 60 }),
     type: (e) => tab(`await page.keyboard.type(A.text);`, { text: e.text }),
     key: (e) => tab(`await page.keyboard.press(A.chord);`, { chord: chord(e.combo) }),
   } : {
@@ -150,14 +156,15 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     look: (full) => desk({ cmd: "state", text: false, shot, native: true, delta: state.id, full }),
     click: (e) => desk({ cmd: "click", x: e.x, y: e.y, ...(e.right ? { button: "right" } : {}), ...(e.count > 1 ? { count: 2 } : {}) }),
     drag: (e) => desk({ cmd: "drag", x: e.x, y: e.y, x2: e.x2, y2: e.y2 }),
-    scroll: (e) => desk({ cmd: "scroll", x: e.x, y: e.y, dx: e.dx, dy: e.dy }),
+    scroll: (e) => desk({ cmd: "scroll", x: e.x, y: e.y, dx: e.dx, dy: e.dy, pixels: e.pixels }),
+    mouse: (e) => desk({ cmd: "mouse", phase: e.phase, x: e.x, y: e.y, count: e.count, ...(e.right ? { button: "right" } : {}) }),
     type: (e) => desk({ cmd: "type", text: e.text }),
     key: (e) => desk({ cmd: "key", combo: e.combo }),
   };
 
   // The owner's input, in the order it was made.
   const queue = [];
-  let busy = false;
+  let busy = false, held = null;
   const pump = async () => {
     if (busy) return;
     busy = true;
@@ -167,7 +174,17 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
       let out;
       if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
       else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
-      else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)) });
+      else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)), pixels: e.pixels === true });
+      else if (e.t === "mouse") {
+        const m = { phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) };
+        if (target.mouse) out = await target.mouse(m);
+        // Where the pointer cannot be held down (a browser tab), the three steps become one click or one drag.
+        else if (m.phase === "down") held = m;
+        else if (m.phase === "up" && held) {
+          const from = held; held = null;
+          out = Math.hypot(m.x - from.x, m.y - from.y) > 6 ? await target.drag({ x: from.x, y: from.y, x2: m.x, y2: m.y }) : await target.click({ x: m.x, y: m.y, right: from.right, count: from.count });
+        }
+      }
       else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
       else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
       else if (e.t === "done") return finish("已经交还给助理，可以关掉这个页面。", true);
@@ -177,27 +194,79 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     busy = false;
   };
 
-  // The direct connection. The browser offers, through the relay and sealed like everything
-  // else, so only the holder of the link can be the other end.
+  // The direct connection. The browser asks for it and this end offers, through the relay and
+  // sealed like everything else, so only the holder of the link can be the other end. It carries
+  // a data channel (input, notices, pictures) and, for a window of the Mac, a video track.
   let ndc = null;
   try { ndc = (await import("node-datachannel")).default; } catch { log("node-datachannel is not installed: no direct connections, everything goes through the relay"); }
+  let cast = null, videoOn = false, meta = null;
+  const sendMeta = () => { if (meta) toBrowser(frame({ meta: { ...meta, app: state.app, reason: state.reason } })); };
+  const stopCast = () => { const c = cast; cast = null; videoOn = false; try { c?.destroy(); } catch {} };
+  // The video of the window, from Miu Desk (see Caster there) onto the track, one frame at a time.
+  const startCast = (track, cfg, mine) => {
+    stopCast();
+    const sock = cast = net.connect(DESK_SOCK);
+    const base = crypto.randomBytes(4).readUInt32BE();
+    let buf = Buffer.alloc(0), frames = 0;
+    sock.on("connect", () => sock.write(JSON.stringify({ cmd: "cast", window: state.window, fps: 30, bitrate: 6_000_000 }) + "\n"));
+    sock.on("data", (d) => {
+      buf = buf.length ? Buffer.concat([buf, d]) : d;
+      while (buf.length >= 5) {
+        const len = buf.readUInt32BE(0);
+        if (buf.length < 4 + len) break;
+        const kind = buf[4], body = buf.subarray(5, 4 + len);
+        buf = buf.subarray(4 + len);
+        if (cast !== sock || pc !== mine) continue;
+        try {
+          if (kind === 77) { meta = JSON.parse(body.toString()); sendMeta(); }
+          else if (kind === 69) { log(`video: ${JSON.parse(body.toString()).error}`); }
+          else if (kind === 86 && track.isOpen()) {
+            cfg.timestamp = (base + Math.round(Number(body.readBigUInt64BE(1)) * 0.09)) >>> 0;
+            track.sendMessageBinary(body.subarray(9));
+            if (!videoOn) { videoOn = true; log("video is flowing"); }
+            if (++frames % 900 === 0) log(`video: ${frames} frames`);
+          }
+        } catch (err) { log(`video: ${err.message}`); }
+      }
+    });
+    const gone = () => { if (cast === sock) { cast = null; videoOn = false; needFull = true; acked = seq; wake(); } };
+    sock.on("error", gone);
+    sock.on("close", gone);
+  };
+  const keyFrame = () => { try { cast?.write("k"); } catch {} };
+
   const introduce = (e) => {
     if (!ndc) return;
     try {
-      if (e.desc) {
+      if (e.hello) {
         try { pc?.close(); } catch {}
         dc = null;
-        const mine = pc = new ndc.PeerConnection("host", { iceServers: state.stun || [] });
+        stopCast();
+        const mine = pc = new ndc.PeerConnection("host", { iceServers: state.stun || [], disableAutoNegotiation: true });
         mine.onLocalDescription((sdp, type) => { if (up()) ws.send(frame({ rtc: { desc: { sdp, type } } })); });
         mine.onLocalCandidate((candidate, mid) => { if (up()) ws.send(frame({ rtc: { cand: { candidate, sdpMid: mid } } })); });
-        mine.onDataChannel((ch) => {
-          ch.onMessage((m) => { if (typeof m !== "string") incoming(Buffer.from(m)); });
-          ch.onClosed(() => { if (dc === ch) { dc = null; needFull = true; acked = seq; log("direct connection closed, back to the relay"); wake(); } });
-          const ready = () => { if (pc !== mine) return; dc = ch; needFull = true; acked = seq; log("direct connection open"); wake(); };
-          if (ch.isOpen()) ready(); else ch.onOpen(ready);
-        });
-        mine.setRemoteDescription(String(e.desc.sdp), String(e.desc.type));
-      } else if (e.cand && pc) pc.addRemoteCandidate(String(e.cand.candidate), String(e.cand.sdpMid ?? "0"));
+        mine.onStateChange((s) => { if (pc === mine && (s === "failed" || s === "closed" || s === "disconnected")) { stopCast(); needFull = true; acked = seq; wake(); } });
+        if (state.kind !== "tab" && e.video !== false) {
+          const ssrc = 1 + crypto.randomBytes(3).readUIntBE(0, 3);
+          const video = new ndc.Video("video", "SendOnly");
+          video.addH264Codec(96);
+          video.addSSRC(ssrc, "miu", "miu", "window");
+          const track = mine.addTrack(video);
+          const cfg = new ndc.RtpPacketizationConfig(ssrc, "miu", 96, 90000);
+          const packetizer = new ndc.H264RtpPacketizer("StartSequence", cfg);
+          packetizer.addToChain(new ndc.RtcpSrReporter(cfg));
+          packetizer.addToChain(new ndc.RtcpNackResponder());
+          track.setMediaHandler(packetizer);
+          track.onOpen(() => { if (pc === mine) startCast(track, cfg, mine); });
+          track.onClosed(() => { if (pc === mine) stopCast(); });
+        }
+        const ch = mine.createDataChannel("h");
+        ch.onMessage((m) => { if (typeof m !== "string") incoming(Buffer.from(m)); });
+        ch.onClosed(() => { if (dc === ch) { dc = null; needFull = true; acked = seq; log("direct connection closed, back to the relay"); stopCast(); wake(); } });
+        ch.onOpen(() => { if (pc !== mine) return; dc = ch; needFull = true; acked = seq; log("direct connection open"); sendMeta(); wake(); });
+        mine.setLocalDescription("offer");
+      } else if (e.desc && pc) pc.setRemoteDescription(String(e.desc.sdp), String(e.desc.type));
+      else if (e.cand && pc) pc.addRemoteCandidate(String(e.cand.candidate), String(e.cand.sdpMid ?? "0"));
     } catch (err) { log(`direct connection: ${err.message}`); }
   };
 
@@ -209,6 +278,11 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
     if (e.t === "full") { needFull = true; acked = seq; return wake(); }
     if (e.t === "ping") return toBrowser(frame({ pong: Number(e.n) || 0, direct: direct() }));
     if (e.t === "rtc") return introduce(e);
+    if (e.t === "keyframe") return keyFrame();
+    // A pointer on the move, or a finger scrolling: only where it has got to matters.
+    const tail = queue[queue.length - 1];
+    if (tail && e.t === "mouse" && e.phase === "move" && tail.t === "mouse" && tail.phase === "move") { queue[queue.length - 1] = e; return; }
+    if (tail && e.t === "scroll" && e.pixels && tail.t === "scroll" && tail.pixels) { tail.dx = (Number(tail.dx) || 0) + (Number(e.dx) || 0); tail.dy = (Number(tail.dy) || 0) + (Number(e.dy) || 0); return; }
     queue.push(e);
     pump();
   }
@@ -232,13 +306,14 @@ console.log("\\u0001r\\u0001" + JSON.stringify(R));`);
   };
   connect();
 
-  // Pictures: all of the window once, then only what changed. At most two are on their way at a
+  // Pictures, while no video is flowing: all of the window once, then only what changed. At most two are on their way at a
   // time: the next waits until the browser says it has shown one, so a slow line shows fewer
   // pictures instead of older ones.
   let misses = 0, same = 0;
   while (!over) {
     if (!up() && !direct()) { await nap(300); continue; }
     if (!watching && !direct()) { await nap(1000); continue; }
+    if (videoOn) { await nap(500); continue; }
     if (seq - acked >= 2) {
       if (Date.now() - lastSend < 4000) { await nap(40); continue; }
       acked = seq; needFull = true;   // the browser went quiet: start over with a whole picture
