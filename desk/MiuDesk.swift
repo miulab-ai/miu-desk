@@ -281,6 +281,8 @@ func element(_ req: [String: Any], _ w: Win) throws -> AXUIElement {
 //   "desk": { "allow": ["bundle.id", ...] }  if present and not empty, only these may be operated
 // A guard against mistakes and against text on screen talking the agent into something, not a
 // wall: a process running as this user has other ways to do harm.
+// It is about what agents do. A window handed to the owner is the owner's own hand on their own
+// Mac, so a hand-off may open any app, these included, and the owner's input reaches it.
 let defaultDeny = ["com.apple.Terminal", "com.googlecode.iterm2", "dev.warp.Warp-Stable", "com.mitchellh.ghostty", "net.kovidgoyal.kitty", "io.alacritty",
                    "com.apple.keychainaccess", "com.apple.Passwords", "com.apple.systempreferences", "com.apple.SecurityAgent",
                    "com.1password.1password", "com.bitwarden.desktop"]
@@ -296,10 +298,11 @@ func policy() -> (deny: Set<String>, allow: Set<String>) {
 }
 
 func guardApp(_ pid: pid_t) throws {
+    if ownerInput { return }   // part of a hand-off: the owner's window, the owner's input
     guard pid != 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
     let id = (app.bundleIdentifier ?? "").lowercased(), name = app.localizedName ?? "this app"
     let p = policy()
-    if p.deny.contains(id) { throw Fail(message: "\(name) is off limits: the owner has not opened it to agents (terminals, password stores and system settings are closed by default). If the task needs it, ask the owner to do that step.") }
+    if p.deny.contains(id) { throw Fail(message: "\(name) is off limits: the owner has not opened it to agents (terminals, password stores and system settings are closed by default). The owner can do a step in it themselves: handOff(app, reason) gives them the window.") }
     if !p.allow.isEmpty, !p.allow.contains(id) { throw Fail(message: "\(name) (\(id)) is not on the owner's list of apps agents may operate (desk.allow in config.json). Ask the owner.") }
 }
 
@@ -1095,6 +1098,7 @@ func startCast(_ req: [String: Any], _ fd: Int32) {
     castersLock.lock(); casters[fd] = caster; castersLock.unlock()
     if !CGPreflightScreenCaptureAccess() { caster.fail("Screen Recording is not granted to MiuDesk"); return }
     if (try? findWindow(caster.windowID)) == nil || caster.windowID == 0 { caster.fail("no such window on screen"); return }
+    ownerInput = (req["owner"] as? Bool) == true   // the video of a hand-off goes to the owner
     if let w = try? findWindow(caster.windowID), (try? guardApp(w.pid)) == nil { caster.fail("that app is off limits"); return }
     caster.start()
 }

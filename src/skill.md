@@ -108,13 +108,15 @@ const { ownerPressedDone } = await win.takeBack();
 owner's browser, on any device and from anywhere, the link shows that window live and passes their
 mouse, touch and typing to it; it works in one browser, for `minutes` minutes, and has a "done"
 button. `url` is `null` when no relay is configured. What the owner types is not returned or
-logged. Any window of this Mac can be handed off, a browser's included:
+logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
+refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its
+window to the owner without the script seeing or operating it; `await takeBack()` ends it.
 `miu-desk handoff "ego lite" "log in"` and `miu-desk takeback` do the same from the shell.
 
 ## What is refused
 
 - Apps the owner has closed to agents (by default: terminals, password managers, System Settings,
-  Keychain Access): `app()` fails and says so.
+  Keychain Access): `app()` fails and says so. They can still be handed to the owner: `handOff(name, reason)`.
 - Typing or filling into a password field: the error says it is the owner's to type. `handOff()`.
 - Acting while another task holds the screen (`DESK_BUSY`).
 

@@ -178,7 +178,7 @@ async function host(path) {
     const sock = cast = net.connect(DESK_SOCK);
     const base = crypto.randomBytes(4).readUInt32BE();
     let buf = Buffer.alloc(0), frames = 0;
-    sock.on("connect", () => sock.write(JSON.stringify({ cmd: "cast", window: state.window, fps: 30, bitrate: 6_000_000 }) + "\n"));
+    sock.on("connect", () => sock.write(JSON.stringify({ cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
     sock.on("data", (d) => {
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       while (buf.length >= 5) {

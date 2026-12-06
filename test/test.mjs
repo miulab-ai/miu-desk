@@ -44,7 +44,7 @@ const nodes = () => [
 const desk = await serve(join(HOME, "run", "desk.sock"), (req) => {
   mac.requests.push(req);
   if (req.cmd === "status") return { ok: true, pid: 1, display: "1920×1080 points", accessibility: true, screenRecording: true };
-  if (req.cmd === "open") return /terminal/i.test(req.app) ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
+  if (req.cmd === "open") return /terminal/i.test(req.app) && !req.owner ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
     : { ok: true, name: "Notes", bundle: "com.apple.Notes", pid: 9, launched: false, windows: [{ id: 7, title: "Notes", w: 800, h: 600 }] };
   if (req.cmd === "state" && req.shot) fs.writeFileSync(req.shot, "jpeg-bytes");
   if (req.cmd === "state") return { ok: true, window: 7, app: "Notes", title: "Notes", frameW: 800, frameH: 600, tree: "", nodes: mac.blank ? [] : nodes(), ...(req.shot ? { shot: req.shot } : {}) };
@@ -125,6 +125,12 @@ ok("typing into a password field is refused and stops the script", r.code === 1 
 
 r = await script(`await app("Terminal")`);
 ok("a closed app is refused", r.code === 1 && r.out.includes("off limits"), r.out);
+
+mac.requests.length = 0;
+r = await script(`console.log(JSON.stringify(await handOff("Terminal", "run the sudo command")))`);
+ok("a closed app can still be handed to the owner, and only as the owner's", r.code === 0 && r.out.includes('"handedOff"') && mac.requests.filter((x) => x.cmd === "open" || x.cmd === "activate").length === 2 && mac.requests.filter((x) => x.cmd === "open" || x.cmd === "activate").every((x) => x.owner === true) && !mac.requests.some((x) => x.cmd === "state"), r.out + JSON.stringify(mac.requests));
+r = await script(`await handOff("Terminal", "x")\nawait app("Terminal")`);
+ok("handing it off does not open it to the script", r.code === 1 && r.out.includes("off limits"), r.out);
 
 r = await script(`const win = await app("Notes")\nawait win.waitForSelector('text=Nowhere', { timeout: 400 })`);
 ok("waitForSelector reports what did not appear", r.code === 1 && r.out.includes("DESK_WAIT_TIMEOUT") && r.out.includes("did not appear"), r.out);

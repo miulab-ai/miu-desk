@@ -329,6 +329,24 @@ export async function app(name, { window, launch = true } = {}) {
   if (!win) throw new DeskError(`${info.name} has no window matching ${JSON.stringify(window)}. It has: ${info.windows.map((w) => `${w.id} "${w.title}"`).join(", ")}`, "DESK_NOT_FOUND");
   return new Window(info, win);
 }
+/**
+ * Give a window of any app to the owner, the apps closed to agents included (a terminal for a
+ * command only they should run, System Settings for a grant): the agent does not get to see or
+ * operate it, the owner does. Returns { handedOff, url, minutes } like win.handOff().
+ */
+export async function handOff(name, reason = "", { window, launch = true } = {}) {
+  await lease();
+  const info = await desk({ cmd: "open", app: name, launch, owner: true }, 30_000);
+  if (!info.windows.length) throw new DeskError(`${info.name} is running but shows no window to hand off.`, "DESK_NO_WINDOW");
+  const win = window === undefined ? info.windows[0]
+    : info.windows.find((w) => w.id === window || (typeof window === "string" && w.title.toLowerCase().includes(window.toLowerCase())));
+  if (!win) throw new DeskError(`${info.name} has no window matching ${JSON.stringify(window)}. It has: ${info.windows.map((w) => `${w.id} "${w.title}"`).join(", ")}`, "DESK_NOT_FOUND");
+  await desk({ cmd: "activate", window: win.id, owner: true });
+  const link = await startHandoff({ window: win.id, app: info.name, reason });
+  return { handedOff: `${info.name}, window ${win.id}`, url: link?.url ?? null, minutes: link?.minutes ?? null };
+}
+/** End the hand-off in progress. Returns { ownerPressedDone }. */
+export async function takeBack() { const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; }
 /** Running apps and their windows, as text. */
 export async function apps() { return (await desk({ cmd: "apps" })).text; }
 /** Whether the helper runs and has its grants. */
@@ -373,6 +391,7 @@ const HELP = {
   "win.windows": "await win.windows() -> the app's windows on screen: [{ id, title, … }].",
   "win.handOff": "await win.handOff(reason) -> { handedOff, url, minutes }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (one browser, `minutes` long), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
   "win.takeBack": "await win.takeBack() -> { ownerPressedDone }: ends the link.",
+  "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, minutes }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
 };
 export function help(topic) {
@@ -381,7 +400,7 @@ export function help(topic) {
   emit((hits.length ? hits : Object.keys(HELP)).map((k) => `${k}\n  ${HELP[k]}`).join("\n"));
 }
 
-/** Runs one script. It sees app, apps, status, finish, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
+/** Runs one script. It sees app, apps, status, finish, handOff, takeBack, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
 export async function runScript(code, { timeoutMs = 120_000 } = {}) {
   const AsyncFunction = (async () => {}).constructor;
   const show = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
@@ -389,7 +408,7 @@ export async function runScript(code, { timeoutMs = 120_000 } = {}) {
   let timer;
   try {
     await Promise.race([
-      new AsyncFunction("app", "apps", "status", "finish", "help", "sleep", "console", code)(app, apps, status, finish, help, sleep, { log, error: log, warn: log, info: log }),
+      new AsyncFunction("app", "apps", "status", "finish", "handOff", "takeBack", "help", "sleep", "console", code)(app, apps, status, finish, handOff, takeBack, help, sleep, { log, error: log, warn: log, info: log }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new DeskError(`the script ran longer than ${timeoutMs / 1000} s and was stopped; what it had done stays done. Split it into shorter scripts, or pass --timeout.`, "DESK_SCRIPT_TIMEOUT")), timeoutMs); }),
     ]);
     return 0;
