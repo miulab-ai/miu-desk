@@ -118,6 +118,12 @@ window and passes their taps and typing on to it; a "done" button gives it back.
 A web page is handed off the same way: the agent's browser is an app on this Mac, so its window
 is the thing handed over (`miu-desk handoff "ego lite"`). There is no separate path for tabs.
 
+A phone plugged into this Mac by USB can be handed off too. [Miu Bridge](https://github.com/miulab-ai/miu-bridge)
+serves its background screen as video on a socket that adb reaches
+(`adb forward tcp:0 localabstract:miubridge-cast`), and `miu-desk handoff --stream 127.0.0.1:<port>`
+puts that on the same page: one finger there is one finger on the phone, and a 返回 button is Back.
+The phone's video only goes over a direct connection; there are no pictures through the relay.
+
 ```json
 { "handoff": { "relay": "https://relay.example.com" } }
 ```

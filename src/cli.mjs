@@ -13,6 +13,7 @@ const USAGE = `miu-desk <command>
                              EOF
   handoff <app> [reason]   give an app's front window to the owner; prints the link for their browser
   handoff --last [reason]  the same for the window this holder last worked in
+  handoff --stream <host:port> [name] [reason]   a screen that streams itself (Miu Bridge's cast socket, through adb forward)
   takeback                 end that hand-off; prints whether the owner pressed "done"
   status                   whether the helper runs and has its grants
   apps                     running apps and their windows
@@ -36,6 +37,12 @@ else if (cmd === "nodejs") {
 } else if (cmd === "handoff") {
   if (!rest[0]) { console.error("usage: miu-desk handoff <app> [reason] | handoff --last [reason]"); process.exit(2); }
   if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
+  else if (rest[0] === "--stream") await run(async () => {
+    if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error("usage: miu-desk handoff --stream <host:port> [name] [reason]");
+    const { startHandoff } = await import("./handoff.mjs");
+    const link = await startHandoff({ stream: rest[1], app: rest[2] || "手机", reason: rest.slice(3).join(" ") });
+    return { handedOff: rest[2] || "手机", url: link?.url ?? null, minutes: link?.minutes ?? null };
+  });
   else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
 } else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; });
 else if (cmd === "status") await run(status);

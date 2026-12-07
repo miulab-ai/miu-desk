@@ -43,12 +43,13 @@ function relay() {
   return base ? { base, stun, onDone: process.env.MIU_DESK_HANDOFF_DONE || (typeof conf.done === "string" ? conf.done : ""), link: (process.env.MIU_DESK_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
 }
 
-/** Starts the host for one window of this Mac. Returns { url, minutes }, or null when no relay is configured. */
-export async function startHandoff({ window, app, reason = "" }) {
+/** Starts the host for one window of this Mac, or for `stream`: "host:port" of a screen that sends its own
+ * video and takes touches (the cast socket of Miu Bridge, through adb forward). Returns { url, minutes }, or null when no relay is configured. */
+export async function startHandoff({ window, app, reason = "", stream }) {
   const r = relay();
   if (!r) return null;
   await stopHandoff();
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, window, app, reason, started: Date.now(), done: false };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, window, app, stream, reason, started: Date.now(), done: false };
   fs.mkdirSync(RUN, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
@@ -123,10 +124,23 @@ async function host(path) {
   process.on("SIGTERM", () => finish("助理已经接回这个窗口，可以关掉这个页面。"));
   setTimeout(() => finish("这个链接过期了。需要的话请让助理重新发一个。"), MINUTES * 60_000);
 
-  // ---- what is shown and operated: one window of this Mac ----
+  // ---- what is shown and operated: one window of this Mac, or a screen that streams itself ----
   const shot = path.replace(/\.json$/, ".jpg");
+  let cast = null, videoOn = false, meta = null;
+  // To a stream, one JSON line per action on the connection the video comes by; without video, nowhere.
+  const line = (o) => { if (!cast) return { ok: false, error: "no video connection" }; try { cast.write(JSON.stringify(o) + "\n"); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; } };
+  const finger = (phase, x, y) => line({ t: "touch", phase, x, y });
+  const streamed = {
+    look: async () => ({ ok: false, error: "a stream shows itself by video only" }),
+    click: (e) => (finger("down", e.x, e.y), finger("up", e.x, e.y)),
+    drag: (e) => (finger("down", e.x, e.y), finger("move", e.x2, e.y2), finger("up", e.x2, e.y2)),
+    scroll: (e) => line({ t: "scroll", x: e.x, y: e.y, dx: e.dx, dy: e.dy }),
+    mouse: (e) => finger(e.phase, e.x, e.y),
+    type: (e) => line({ t: "text", text: e.text }),
+    key: (e) => line({ t: "key", combo: e.combo }),
+  };
   const desk = (req) => rpc(DESK_SOCK, { ...req, window: state.window, owner: true }, 30_000);
-  const target = {
+  const target = state.stream ? streamed : {
     type: "image/jpeg",
     // The screen's own pixels (clicks stay in points), and after the first picture only what changed.
     look: (full) => desk({ cmd: "state", text: false, shot, native: true, delta: state.id, full }),
@@ -169,16 +183,17 @@ async function host(path) {
   // a data channel (input, notices, pictures) and, for a window of the Mac, a video track.
   let ndc = null;
   try { ndc = (await import("node-datachannel")).default; } catch { log("node-datachannel is not installed: no direct connections, everything goes through the relay"); }
-  let cast = null, videoOn = false, meta = null;
   const sendMeta = () => { if (meta) toBrowser(frame({ meta: { ...meta, app: state.app, reason: state.reason } })); };
   const stopCast = () => { const c = cast; cast = null; videoOn = false; try { c?.destroy(); } catch {} };
-  // The video of the window, from Miu Desk (see Caster there) onto the track, one frame at a time.
+  // The video of the window, from Miu Desk (see Caster there), or of the stream, onto the track, one frame at a time.
+  // Both send the same frames: 4 bytes of length, a kind (M meta, V video, E error), the payload.
+  const [streamHost, streamPort] = String(state.stream || "").split(/:(?=\d+$)/);
   const startCast = (track, cfg, mine) => {
     stopCast();
-    const sock = cast = net.connect(DESK_SOCK);
+    const sock = cast = state.stream ? net.connect({ host: streamHost, port: Number(streamPort) }) : net.connect(DESK_SOCK);
     const base = crypto.randomBytes(4).readUInt32BE();
     let buf = Buffer.alloc(0), frames = 0;
-    sock.on("connect", () => sock.write(JSON.stringify({ cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
+    sock.on("connect", () => sock.write(JSON.stringify(state.stream ? { fps: 30, bitrate: 4_000_000, maxSide: 1600 } : { cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
     sock.on("data", (d) => {
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       while (buf.length >= 5) {
@@ -203,7 +218,7 @@ async function host(path) {
     sock.on("error", gone);
     sock.on("close", gone);
   };
-  const keyFrame = () => { try { cast?.write("k"); } catch {} };
+  const keyFrame = () => { if (state.stream) line({ t: "k" }); else try { cast?.write("k"); } catch {} };
 
   const introduce = (e) => {
     if (!ndc) return;
@@ -283,7 +298,7 @@ async function host(path) {
   while (!over) {
     if (!up() && !direct()) { await nap(300); continue; }
     if (!watching && !direct()) { await nap(1000); continue; }
-    if (videoOn) { await nap(500); continue; }
+    if (videoOn || state.stream) { await nap(500); continue; }
     if (seq - acked >= 2) {
       if (Date.now() - lastSend < 4000) { await nap(40); continue; }
       acked = seq; needFull = true;   // the browser went quiet: start over with a whole picture

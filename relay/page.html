@@ -14,7 +14,8 @@
   header, footer { background: var(--bar); padding: 6px 10px; display: flex; gap: 8px; align-items: center; flex: none; }
   header { border-bottom: 1px solid var(--line); padding-top: max(6px, env(safe-area-inset-top)); }
   footer { border-top: 1px solid var(--line); padding-bottom: max(6px, env(safe-area-inset-bottom)); overflow-x: auto; }
-  @media (hover: hover) and (pointer: fine) { footer { display: none; } }
+  @media (hover: hover) and (pointer: fine) { footer { display: none; } body.phone footer { display: flex; } }
+  .phone-only { display: none; } body.phone .phone-only { display: inline-block; }
   #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #what small, #meter { color: var(--dim); }
   #meter { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
@@ -48,6 +49,7 @@
   <div id="tip" style="opacity:0"></div>
 </div>
 <footer>
+  <button class="phone-only" data-key="back">返回</button>
   <button id="kb">键盘</button>
   <button data-key="return">回车</button>
   <button data-key="delete">退格</button>
@@ -121,6 +123,9 @@
   if (window.visualViewport) { visualViewport.addEventListener("resize", fitBody); visualViewport.addEventListener("scroll", fitBody); }
   addEventListener("resize", fitBody);
   fitBody();
+  // A screen that takes touches (a phone): one finger goes down, moves and comes up over there as it does here.
+  let fingerThrough = false;
+  function phone(on) { if (on === fingerThrough) return; fingerThrough = on; document.body.classList.toggle("phone", on); if (on && touchy) tip("手指直接操作手机 · 双指＝缩放画面", 6000); }
   function setSize(w, h) { if (w > 0 && h > 0 && (size.w !== w || size.h !== h)) { size = { w, h }; layout(); } }
   function title(head) {
     $("what").innerHTML = "";
@@ -170,7 +175,7 @@
     if (head.closed) { over = true; return say(head.closed); }
     if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
     if (head.rtc) return introduce(head.rtc);
-    if (head.meta) { setSize(head.meta.w, head.meta.h); return title(head.meta); }
+    if (head.meta) { setSize(head.meta.w, head.meta.h); phone(head.meta.touch === true); return title(head.meta); }
     if (!head.n || head.n <= lastN) return;   // one that came the slow way after a newer one
     lastN = head.n;
     const bitmap = await createImageBitmap(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
@@ -304,14 +309,18 @@
     cancelAnimationFrame(glide);
     fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     stage.setPointerCapture(e.pointerId);
-    if (fingers.size === 1) {
+    if (fingers.size === 1 && fingerThrough) {
+      const p = at(e);
+      touch = { mode: inside(p) ? "finger" : "none", last: p, x: e.clientX, y: e.clientY };
+      if (touch.mode === "finger") { moving = null; mouse("down", p, { count: 1 }); }
+    } else if (fingers.size === 1) {
       const p = at(e);
       touch = { mode: inside(p) ? "tap" : "none", start: p, x: e.clientX, y: e.clientY, t: performance.now(), vx: 0, vy: 0, last: p };
       const mine = touch;
       touch.timer = setTimeout(() => { if (touch === mine && touch.mode === "tap") { touch.mode = "press"; navigator.vibrate && navigator.vibrate(12); } }, 420);
     } else if (touch) {
       clearTimeout(touch.timer);
-      if (touch.mode === "drag") mouse("up", touch.last);
+      if (touch.mode === "drag" || touch.mode === "finger") { moveNow(); mouse("up", touch.last); }
       const [a, b] = [...fingers.values()];
       touch.mode = "pinch";
       touch.gap = Math.hypot(a.x - b.x, a.y - b.y); touch.mx = (a.x + b.x) / 2; touch.my = (a.y + b.y) / 2;
@@ -333,6 +342,8 @@
       touch.gap = gap; touch.mx = mx; touch.my = my;
       return;
     }
+    if (touch.mode === "finger") { touch.last = clamp(at(e)); move(touch.last); return; }
+    if (touch.mode === "none") return;
     const far = Math.hypot(e.clientX - touch.x, e.clientY - touch.y) > 9;
     if (touch.mode === "tap" && far) { clearTimeout(touch.timer); touch.mode = "scroll"; }
     else if (touch.mode === "press" && far) { touch.mode = "drag"; mouse("down", touch.start, { count: 1 }); }
@@ -351,6 +362,7 @@
     if (fingers.size) return;   // the last finger to leave ends the gesture
     const t = touch; touch = null;
     clearTimeout(t.timer);
+    if (t.mode === "finger") { moveNow(); mouse("up", clamp(at(e))); return; }
     if (e.type === "pointercancel") { if (t.mode === "drag") mouse("up", t.last); return; }
     if (t.mode === "tap") { const n = presses(e); placeKeys(e); mouse("down", t.start, { count: n }); mouse("up", t.start, { count: n }); }
     else if (t.mode === "press") { mouse("down", t.start, { right: true, count: 1 }); mouse("up", t.start, { right: true, count: 1 }); }
