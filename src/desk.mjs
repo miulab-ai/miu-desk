@@ -36,6 +36,9 @@ const stateFile = join(RUN, `desk-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const memory = readJson(stateFile, { seen: {} });
 const saveMemory = () => { try { fs.mkdirSync(RUN, { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(memory)); } catch {} };
 
+// The window this holder last bound: what `miu-desk handoff` with no app gives the owner.
+const remember = (w) => { if (memory.last?.window === w.windowId) return; memory.last = { app: w.app, bundle: w.bundle, window: w.windowId }; saveMemory(); };
+
 export const emit = (text) => { process.stdout.write(String(text) + "\n"); };
 // `miu-desk ... | head` closes the pipe early; the script must still run to its end.
 process.stdout.on("error", () => {});
@@ -121,6 +124,7 @@ class Window {
     this.app = info.name;
     this.bundle = info.bundle;
     this.windowId = win.id;
+    remember(this);
     const self = this;
     // The pointer, for what the element list does not show: x and y are pixels of screenshot().
     this.mouse = {
@@ -152,6 +156,7 @@ class Window {
     if (!info.windows.length) throw new DeskError(`${this.app} has no window on screen any more. Open one (win.menu("File > New")) or call app() again.`, "DESK_NO_WINDOW");
     const was = this.windowId;
     this.windowId = info.windows[0].id;
+    remember(this);
     this.#nodes = null;
     return `window ${was} has closed; this is now window ${this.windowId} "${info.windows[0].title}" of ${this.app}`;
   }
@@ -344,6 +349,13 @@ export async function handOff(name, reason = "", { window, launch = true } = {})
   await desk({ cmd: "activate", window: win.id, owner: true });
   const link = await startHandoff({ window: win.id, app: info.name, reason });
   return { handedOff: `${info.name}, window ${win.id}`, url: link?.url ?? null, minutes: link?.minutes ?? null };
+}
+/** handOff() for the window this holder last worked in (the front window of that app, if that one is gone). */
+export async function handOffLast(reason = "") {
+  const last = memory.last;
+  if (!last) throw new DeskError("this holder has not used a window of this Mac yet, so there is none to hand off; name the app: miu-desk handoff <app>", "DESK_NOT_FOUND");
+  try { return await handOff(last.bundle || last.app, reason, { window: last.window, launch: false }); }
+  catch (e) { if (e.code !== "DESK_NOT_FOUND") throw e; return handOff(last.bundle || last.app, reason, { launch: false }); }
 }
 /** End the hand-off in progress. Returns { ownerPressedDone }. */
 export async function takeBack() { const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; }

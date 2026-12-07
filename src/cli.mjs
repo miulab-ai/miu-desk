@@ -1,6 +1,6 @@
 // `miu-desk`: the command an agent runs from its shell.
 import fs from "node:fs";
-import { HOME, apps, finish, handOff, runScript, status } from "./desk.mjs";
+import { HOME, apps, finish, handOff, handOffLast, runScript, status } from "./desk.mjs";
 
 const USAGE = `miu-desk <command>
 
@@ -12,6 +12,7 @@ const USAGE = `miu-desk <command>
                              console.log(await win.snapshot());
                              EOF
   handoff <app> [reason]   give an app's front window to the owner; prints the link for their browser
+  handoff --last [reason]  the same for the window this holder last worked in
   takeback                 end that hand-off; prints whether the owner pressed "done"
   status                   whether the helper runs and has its grants
   apps                     running apps and their windows
@@ -33,8 +34,9 @@ else if (cmd === "nodejs") {
   if (!code.trim()) { console.error("miu-desk nodejs: give a script on stdin, as a file, or with -e"); process.exit(2); }
   process.exitCode = await runScript(code, { timeoutMs: (Number(timeout) || 120) * 1000 });
 } else if (cmd === "handoff") {
-  if (!rest[0]) { console.error("usage: miu-desk handoff <app> [reason]"); process.exit(2); }
-  await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
+  if (!rest[0]) { console.error("usage: miu-desk handoff <app> [reason] | handoff --last [reason]"); process.exit(2); }
+  if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
+  else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
 } else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; });
 else if (cmd === "status") await run(status);
 else if (cmd === "apps") await run(apps);
