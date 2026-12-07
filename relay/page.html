@@ -15,6 +15,7 @@
   header { border-bottom: 1px solid var(--line); padding-top: max(6px, env(safe-area-inset-top)); }
   footer { border-top: 1px solid var(--line); padding-bottom: max(6px, env(safe-area-inset-bottom)); overflow-x: auto; }
   @media (hover: hover) and (pointer: fine) { footer { display: none; } body.phone footer { display: flex; } }
+  #shield { position: absolute; left: 12px; right: 12px; top: 12px; z-index: 5; padding: 10px 12px; border-radius: 10px; background: rgba(40, 40, 40, .92); color: #fff; font-size: 14px; display: none; pointer-events: none; }
   .phone-only { display: none; } body.phone .phone-only { display: inline-block; }
   #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #what small, #meter { color: var(--dim); }
@@ -47,6 +48,7 @@
   <div id="box"><canvas id="screen" width="2" height="2"></canvas><video id="video" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5-page" disablepictureinpicture></video></div>
   <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="键盘输入"></textarea>
   <div id="tip" style="opacity:0"></div>
+  <div id="shield">这一页设了防截屏(比如登录、支付页),所以这里是黑的,点击和按键也传不过去。只有手机本机的屏幕能显示和操作它。</div>
 </div>
 <footer>
   <button class="phone-only" data-key="back">返回</button>
@@ -175,7 +177,7 @@
     if (head.closed) { over = true; return say(head.closed); }
     if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
     if (head.rtc) return introduce(head.rtc);
-    if (head.meta) { setSize(head.meta.w, head.meta.h); phone(head.meta.touch === true); return title(head.meta); }
+    if (head.meta) { setSize(head.meta.w, head.meta.h); phone(head.meta.touch === true); $("shield").style.display = (head.meta.protected || []).length ? "block" : "none"; return title(head.meta); }
     if (!head.n || head.n <= lastN) return;   // one that came the slow way after a newer one
     lastN = head.n;
     const bitmap = await createImageBitmap(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
