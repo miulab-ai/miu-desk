@@ -113,6 +113,24 @@ refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo 
 window to the owner without the script seeing or operating it; `await takeBack()` ends it.
 `miu-desk handoff "ego lite" "log in"` and `miu-desk takeback` do the same from the shell.
 
+`await handOffScreen(reason)` (`miu-desk handoff --screen [reason]`) gives the owner the whole main
+display instead of one window: every app on it, the Dock, the menu bar, system dialogs. Their input
+goes wherever they put it. Hand off one window when the step is in one app.
+
+## Recording
+
+```js
+const rec = await record("screen");            // or an app name, or a Window from app()
+// … what should be on the video …
+const [file] = await stopRecording(rec.id);    // { path, seconds, bytes, … }
+```
+
+The video is an .mp4 written by the system while it runs; screenshots and actions go on as usual,
+and a script may end while it records (`miu-desk record stop` ends it later). A window's recording
+shows only that app's windows. Without `path` the file goes to the work folder. It stops by itself
+after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [file.mp4]`,
+`miu-desk record stop [id]`, `miu-desk record list`.
+
 ## What is refused
 
 - Apps the owner has closed to agents (by default: terminals, password managers, System Settings,

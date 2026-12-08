@@ -121,7 +121,7 @@ async function host(path) {
     log(`over: ${message}`);
     process.exit(0);
   };
-  process.on("SIGTERM", () => finish("助理已经接回这个窗口，可以关掉这个页面。"));
+  process.on("SIGTERM", () => finish(`助理已经接回${state.window === 0 ? "屏幕" : "这个窗口"}，可以关掉这个页面。`));
   setTimeout(() => finish("这个链接过期了。需要的话请让助理重新发一个。"), MINUTES * 60_000);
 
   // ---- what is shown and operated: one window of this Mac, or a screen that streams itself ----
@@ -183,7 +183,7 @@ async function host(path) {
   // a data channel (input, notices, pictures) and, for a window of the Mac, a video track.
   let ndc = null;
   try { ndc = (await import("node-datachannel")).default; } catch { log("node-datachannel is not installed: no direct connections, everything goes through the relay"); }
-  const sendMeta = () => { if (meta) toBrowser(frame({ meta: { ...meta, app: state.app, reason: state.reason } })); };
+  const sendMeta = () => { if (meta) toBrowser(frame({ meta: { ...meta, app: state.app, reason: state.reason, ...(state.window === 0 ? { title: "" } : {}) } })); };
   const stopCast = () => { const c = cast; cast = null; videoOn = false; try { c?.destroy(); } catch {} };
   // The video of the window, from Miu Desk (see Caster there), or of the stream, onto the track, one frame at a time.
   // Both send the same frames: 4 bytes of length, a kind (M meta, V video, E error), the payload.
@@ -317,7 +317,7 @@ async function host(path) {
       try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
     }
     if (changed) {
-      toBrowser(frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: res.title, reason: state.reason, type: target.type }, picture));
+      toBrowser(frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: state.window === 0 ? "" : res.title, reason: state.reason, type: target.type }, picture));
       needFull = false; lastSend = Date.now(); same = 0;
     } else same++;
     await nap(same < 40 ? 30 : 250);

@@ -115,6 +115,11 @@ Some steps are the owner's: a password, a verification code, a payment. `win.han
 returns a link the agent can send them. Opened on a phone or any browser, the link shows that one
 window and passes their taps and typing on to it; a "done" button gives it back.
 
+The whole screen can be handed off as well: `miu-desk handoff --screen` (`handOffScreen()` in a
+script) shows the owner the Mac's main display with every app on it, and their input goes wherever
+they put it, as if they sat at the Mac. Use it when the step spans apps or needs the Dock, the menu
+bar or a system dialog; for one app, hand off its window so they see only that.
+
 A web page is handed off the same way: the agent's browser is an app on this Mac, so its window
 is the thing handed over (`miu-desk handoff "ego lite"`). There is no separate path for tabs.
 
@@ -157,6 +162,17 @@ The phone's video only goes over a direct connection; there are no pictures thro
   clicks, a moving finger scrolls, a finger held still and then moved drags (held and released:
   a right click), and two fingers enlarge the picture. The header shows which way it is
   connected, the round-trip time and the frames per second.
+
+## Recording
+
+`miu-desk record start <app|--screen> [file.mp4]` records a window, or the whole main display, to
+an H.264 .mp4 until `miu-desk record stop`; `record(target)` and `stopRecording()` do the same in a
+script. ScreenCaptureKit writes the file itself (macOS 15 or later), so a recording costs the agent
+nothing while it runs and its screenshots keep working. A window's recording shows that app's
+windows only and follows the window when it moves. Without a path the file goes to the work folder
+(`MIU_DESK_OUT`). A recording that is not stopped ends after 30 minutes (`--minutes`). Apps closed to
+agents cannot be recorded as a window; the whole display is recorded as it is, as a screenshot of
+it is.
 
 ## Limits, said plainly
 

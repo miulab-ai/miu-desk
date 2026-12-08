@@ -17,7 +17,7 @@
 // A broker is optional. When MIU_DESK_BROKER names a Unix socket (the miumiu daemon's), the
 // screen is leased through it so only one task acts on it at a time.
 import fs from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { HOME, RUN, DESK_SOCK, HOLDER, OUT, chord, readJson, rpc } from "./base.mjs";
 import { startHandoff, stopHandoff } from "./handoff.mjs";
@@ -357,8 +357,36 @@ export async function handOffLast(reason = "") {
   try { return await handOff(last.bundle || last.app, reason, { window: last.window, launch: false }); }
   catch (e) { if (e.code !== "DESK_NOT_FOUND") throw e; return handOff(last.bundle || last.app, reason, { launch: false }); }
 }
+/** Give the whole main display to the owner: every app on it, the apps closed to agents included. Returns { handedOff, url, minutes }. */
+export async function handOffScreen(reason = "") {
+  await lease();
+  const link = await startHandoff({ window: 0, app: "整个屏幕", reason });
+  return { handedOff: "the whole screen of this Mac (main display, every app on it)", url: link?.url ?? null, minutes: link?.minutes ?? null };
+}
 /** End the hand-off in progress. Returns { ownerPressedDone }. */
 export async function takeBack() { const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; }
+/**
+ * Record a window, or the whole main display ("screen"), to an .mp4 until stopRecording(). `target`: an app name
+ * or bundle id (its front window), a Window from app(), or "screen". Does not need the screen lease: it only watches.
+ * Returns { id, path, app, width, height }.
+ */
+export async function record(target = "screen", { path, fps = 30, minutes = 30, window } = {}) {
+  let id = 0, label = "screen";
+  if (target && typeof target === "object" && "windowId" in target) { id = target.windowId; label = target.app; }
+  else if (target !== "screen" && target !== "--screen") {
+    const info = await desk({ cmd: "open", app: target, launch: false }, 30_000);
+    const w = window === undefined ? info.windows[0] : info.windows.find((x) => x.id === window || (typeof window === "string" && x.title.toLowerCase().includes(window.toLowerCase())));
+    if (!w) throw new DeskError(`${info.name} shows no window${window === undefined ? "" : ` matching ${JSON.stringify(window)}`} to record.`, "DESK_NO_WINDOW");
+    id = w.id; label = info.name;
+  }
+  if (!path) { fs.mkdirSync(OUT, { recursive: true }); path = join(OUT, `recording-${label.replace(/[^\p{L}\p{N}.-]+/gu, "_")}-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}.mp4`); }
+  const r = await desk({ cmd: "record", action: "start", window: id, path: resolve(path), fps, minutes }, 60_000);
+  return { id: r.id, path: r.path, app: r.app, title: r.title, width: r.width, height: r.height, stopsAfterMinutes: minutes };
+}
+/** Stop one recording (its id) or all; waits until each file is closed. Returns [{ id, path, seconds, bytes, … }]. */
+export async function stopRecording(id) { return (await desk({ cmd: "record", action: "stop", ...(id ? { id } : {}) }, 60_000)).stopped; }
+/** The recordings running now. */
+export async function recordings() { return (await desk({ cmd: "record", action: "list" })).recordings; }
 /** Running apps and their windows, as text. */
 export async function apps() { return (await desk({ cmd: "apps" })).text; }
 /** Whether the helper runs and has its grants. */
@@ -404,6 +432,9 @@ const HELP = {
   "win.handOff": "await win.handOff(reason) -> { handedOff, url, minutes }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (one browser, `minutes` long), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
   "win.takeBack": "await win.takeBack() -> { ownerPressedDone }: ends the link.",
   "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, minutes }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
+  "handOffScreen": "await handOffScreen(reason) -> { handedOff, url, minutes }. Gives the whole main display to the owner: every app on it, and what they open there. await takeBack() ends it.",
+  "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window? }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
+  "stopRecording": "await stopRecording(id?) -> [{ id, path, seconds, bytes }]: stops that recording, or all, and waits until the file is closed. await recordings() lists the running ones.",
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
 };
 export function help(topic) {
@@ -412,7 +443,7 @@ export function help(topic) {
   emit((hits.length ? hits : Object.keys(HELP)).map((k) => `${k}\n  ${HELP[k]}`).join("\n"));
 }
 
-/** Runs one script. It sees app, apps, status, finish, handOff, takeBack, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
+/** Runs one script. It sees app, apps, status, finish, handOff, handOffScreen, takeBack, record, stopRecording, recordings, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
 export async function runScript(code, { timeoutMs = 120_000 } = {}) {
   const AsyncFunction = (async () => {}).constructor;
   const show = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
@@ -420,7 +451,7 @@ export async function runScript(code, { timeoutMs = 120_000 } = {}) {
   let timer;
   try {
     await Promise.race([
-      new AsyncFunction("app", "apps", "status", "finish", "handOff", "takeBack", "help", "sleep", "console", code)(app, apps, status, finish, handOff, takeBack, help, sleep, { log, error: log, warn: log, info: log }),
+      new AsyncFunction("app", "apps", "status", "finish", "handOff", "handOffScreen", "takeBack", "record", "stopRecording", "recordings", "help", "sleep", "console", code)(app, apps, status, finish, handOff, handOffScreen, takeBack, record, stopRecording, recordings, help, sleep, { log, error: log, warn: log, info: log }),
       new Promise((_, reject) => { timer = setTimeout(() => reject(new DeskError(`the script ran longer than ${timeoutMs / 1000} s and was stopped; what it had done stays done. Split it into shorter scripts, or pass --timeout.`, "DESK_SCRIPT_TIMEOUT")), timeoutMs); }),
     ]);
     return 0;

@@ -818,7 +818,8 @@ func handle(_ req: [String: Any]) -> [String: Any] {
         case "launch": return try launch(req)
         case "open": return try openApp(req)
         case "activate": return try activate(req)
-        default: return ["ok": false, "error": "unknown cmd (status, apps, open, state, click, set, type, key, scroll, drag, action, menu, launch, activate)"]
+        case "record": return try record(req)
+        default: return ["ok": false, "error": "unknown cmd (status, apps, open, state, click, set, type, key, scroll, drag, action, menu, launch, activate, record)"]
         }
     } catch let f as Fail {
         return ["ok": false, "error": f.message]
@@ -892,6 +893,53 @@ func serve(_ path: String) -> Never {
 var casters: [Int32: Caster] = [:]
 let castersLock = NSLock()
 
+// What ScreenCaptureKit is pointed at for window `window`: that window's rectangle with every
+// window of its app drawn in it, or for 0 the whole main display with everything on it.
+struct Aim {
+    let filter: SCContentFilter
+    let config: SCStreamConfiguration
+    let bounds: CGRect
+    let members: [Int]
+    let meta: [String: Any]
+}
+
+func aim(_ content: SCShareableContent, window: Int, fps: Int, maxSide: Double = 2560) throws -> Aim {
+    let display: SCDisplay, b: CGRect, filter: SCContentFilter
+    var members: [Int] = [], app = "screen", title = "whole display"
+    if window == 0 {
+        guard let d = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else { throw Fail(message: "no display") }
+        display = d
+        b = mainDisplay()
+        filter = SCContentFilter(display: d, excludingWindows: [])
+    } else {
+        guard let target = content.windows.first(where: { Int($0.windowID) == window }), let pid = target.owningApplication?.processID else { throw Fail(message: "the window is closed") }
+        guard let d = content.displays.first(where: { $0.frame.intersects(target.frame) }) ?? content.displays.first else { throw Fail(message: "no display") }
+        display = d
+        let mine = content.windows.filter { $0.owningApplication?.processID == pid }
+        filter = SCContentFilter(display: d, including: mine)
+        let all = windows()
+        if let w = all.first(where: { $0.id == window }) {
+            b = w.bounds
+            members = all.filter { $0.pid == w.pid }.map { $0.id }.sorted()
+            app = w.app; title = w.title
+        } else {
+            b = target.frame
+            members = mine.map { Int($0.windowID) }.sorted()
+        }
+    }
+    let density = CGDisplayCopyDisplayMode(display.displayID).map { Double($0.pixelWidth) / Double(max(1, $0.width)) } ?? 2
+    let scale = min(density, maxSide / Double(max(b.width, b.height)))
+    let pw = max(2, Int(Double(b.width) * scale) / 2 * 2), ph = max(2, Int(Double(b.height) * scale) / 2 * 2)
+    let cfg = SCStreamConfiguration()
+    cfg.sourceRect = CGRect(x: b.minX - display.frame.minX, y: b.minY - display.frame.minY, width: b.width, height: b.height)
+    cfg.width = pw; cfg.height = ph
+    cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
+    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+    cfg.showsCursor = true
+    let f = frame(of: Win(id: window, pid: 0, app: app, title: title, bounds: b, layer: 0))
+    return Aim(filter: filter, config: cfg, bounds: b, members: members, meta: ["w": f.w, "h": f.h, "pixelW": pw, "pixelH": ph, "app": app, "title": title])
+}
+
 final class Caster: NSObject, SCStreamOutput, SCStreamDelegate {
     let windowID: Int, fd: Int32, fps: Int, bitrate: Int
     let queue = DispatchQueue(label: "org.miu.desk.cast")
@@ -957,6 +1005,7 @@ final class Caster: NSObject, SCStreamOutput, SCStreamDelegate {
         t.schedule(deadline: .now() + 0.5, repeating: 0.4)
         t.setEventHandler { [self] in
             if stopped || refreshing { return }
+            if windowID == 0 { if mainDisplay() != bounds { refresh() }; return }
             let all = windows()
             guard let w = all.first(where: { $0.id == windowID }) else { fail("the window is closed"); return }
             let ids = all.filter { $0.pid == w.pid }.map { $0.id }.sorted()
@@ -974,30 +1023,13 @@ final class Caster: NSObject, SCStreamOutput, SCStreamDelegate {
                 defer { refreshing = false }
                 if stopped { return }
                 guard let content else { fail("could not list windows: \(error?.localizedDescription ?? "?")"); return }
-                guard let target = content.windows.first(where: { Int($0.windowID) == windowID }), let pid = target.owningApplication?.processID else { fail("the window is closed"); return }
-                guard let display = content.displays.first(where: { $0.frame.intersects(target.frame) }) ?? content.displays.first else { fail("no display"); return }
-                let mine = content.windows.filter { $0.owningApplication?.processID == pid }
-                let b = target.frame
-                let density = CGDisplayCopyDisplayMode(display.displayID).map { Double($0.pixelWidth) / Double(max(1, $0.width)) } ?? 2
-                let scale = min(density, 2560.0 / Double(max(b.width, b.height)))
-                let pw = max(2, Int(Double(b.width) * scale) / 2 * 2), ph = max(2, Int(Double(b.height) * scale) / 2 * 2)
-                let cfg = SCStreamConfiguration()
-                cfg.sourceRect = CGRect(x: b.minX - display.frame.minX, y: b.minY - display.frame.minY, width: b.width, height: b.height)
-                cfg.width = pw; cfg.height = ph
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                cfg.showsCursor = true
+                let a: Aim
+                do { a = try aim(content, window: windowID, fps: fps) } catch let f as Fail { fail(f.message); return } catch { fail("\(error)"); return }
+                let filter = a.filter, cfg = a.config
                 cfg.queueDepth = 4
-                let filter = SCContentFilter(display: display, including: mine)
-                bounds = b
-                members = mine.map { Int($0.windowID) }.sorted()
-                if let all = Optional(windows()), let w = all.first(where: { $0.id == windowID }) {
-                    bounds = w.bounds
-                    members = all.filter { $0.pid == w.pid }.map { $0.id }.sorted()
-                    let f = frame(of: w)
-                    let meta: [String: Any] = ["w": f.w, "h": f.h, "pixelW": pw, "pixelH": ph, "app": w.app, "title": w.title]
-                    send(77, (try? JSONSerialization.data(withJSONObject: meta)) ?? Data())
-                }
+                bounds = a.bounds
+                members = a.members
+                send(77, (try? JSONSerialization.data(withJSONObject: a.meta)) ?? Data())
                 if let stream {
                     stream.updateContentFilter(filter) { _ in }
                     stream.updateConfiguration(cfg) { _ in }
@@ -1097,10 +1129,142 @@ func startCast(_ req: [String: Any], _ fd: Int32) {
                         bitrate: max(300_000, min(20_000_000, (req["bitrate"] as? NSNumber)?.intValue ?? 4_000_000)))
     castersLock.lock(); casters[fd] = caster; castersLock.unlock()
     if !CGPreflightScreenCaptureAccess() { caster.fail("Screen Recording is not granted to MiuDesk"); return }
-    if (try? findWindow(caster.windowID)) == nil || caster.windowID == 0 { caster.fail("no such window on screen"); return }
+    if (try? findWindow(caster.windowID)) == nil { caster.fail("no such window on screen"); return }
     ownerInput = (req["owner"] as? Bool) == true   // the video of a hand-off goes to the owner
     if let w = try? findWindow(caster.windowID), (try? guardApp(w.pid)) == nil { caster.fail("that app is off limits"); return }
     caster.start()
+}
+
+// MARK: - recording to a file
+
+// A window or the whole display recorded to an H.264 .mp4 for as long as it runs: ScreenCaptureKit
+// writes the file itself (SCRecordingOutput, macOS 15). The picture is aimed as for a hand-off
+// (see aim()); a window's recording follows it when it moves, at the size it had at the start.
+// Each recording has an id; `record` with action start, stop or list. One that is not stopped ends
+// by itself after `minutes` (default 30).
+var recorders: [String: Recorder] = [:]
+let recordersLock = NSLock()
+
+final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOutputDelegate {
+    let id: String, windowID: Int, path: String, fps: Int
+    let queue = DispatchQueue(label: "org.miu.desk.record")
+    var stream: SCStream?
+    var output: SCRecordingOutput?
+    var started = Date(), app = "", title = ""
+    var bounds = CGRect.null, size = (w: 0, h: 0)
+    var failure: String?
+    var finished = DispatchSemaphore(value: 0)
+    var began = DispatchSemaphore(value: 0)
+    var timer: DispatchSourceTimer?
+    var ended = false
+
+    init(id: String, window: Int, path: String, fps: Int) { self.id = id; self.windowID = window; self.path = path; self.fps = fps }
+
+    func start(minutes: Double) throws {
+        let got = DispatchSemaphore(value: 0)
+        var content: SCShareableContent?, listError: Error?
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { c, e in content = c; listError = e; got.signal() }
+        if got.wait(timeout: .now() + 10) == .timedOut { throw Fail(message: "ScreenCaptureKit did not list the windows within 10 s") }
+        guard let content else { throw Fail(message: "could not list windows: \(listError?.localizedDescription ?? "?")") }
+        let a = try aim(content, window: windowID, fps: fps, maxSide: 1920)
+        bounds = a.bounds; size = (a.config.width, a.config.height)
+        app = a.meta["app"] as? String ?? ""; title = a.meta["title"] as? String ?? ""
+        let s = SCStream(filter: a.filter, configuration: a.config, delegate: self)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)   // frames also go here and are dropped; the file is written by the recording output
+        let rc = SCRecordingOutputConfiguration()
+        rc.outputURL = URL(fileURLWithPath: path)
+        rc.outputFileType = .mp4
+        rc.videoCodecType = .h264
+        let o = SCRecordingOutput(configuration: rc, delegate: self)
+        try s.addRecordingOutput(o)
+        stream = s; output = o
+        let go = DispatchSemaphore(value: 0)
+        var startError: Error?
+        s.startCapture { e in startError = e; go.signal() }
+        if go.wait(timeout: .now() + 10) == .timedOut { throw Fail(message: "the capture did not start within 10 s") }
+        if let startError { throw Fail(message: "could not start recording: \(startError.localizedDescription)") }
+        _ = began.wait(timeout: .now() + 5)
+        if let failure { throw Fail(message: "could not start recording: \(failure)") }
+        started = Date()
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.5, repeating: 0.5)
+        t.setEventHandler { [self] in follow() }
+        t.resume()
+        timer = t
+        DispatchQueue.global().asyncAfter(deadline: .now() + minutes * 60) { [self] in _ = end() }
+    }
+
+    // A window that moved or changed size: the same app's windows at the new place, scaled into the size the file has.
+    func follow() {
+        if ended { return }
+        if windowID == 0 { return }
+        guard let w = windows().first(where: { $0.id == windowID }) else { return }   // closed or hidden: the file goes on, empty
+        if w.bounds == bounds { return }
+        bounds = w.bounds
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { [self] content, _ in
+            queue.async { [self] in
+                guard !ended, let content, let stream, let a = try? aim(content, window: windowID, fps: fps) else { return }
+                a.config.width = size.w; a.config.height = size.h
+                stream.updateContentFilter(a.filter) { _ in }
+                stream.updateConfiguration(a.config) { _ in }
+            }
+        }
+    }
+
+    /// Stops and waits for the file to be closed. Returns what is known about it.
+    func end() -> [String: Any] {
+        var first = false
+        queue.sync { if !ended { ended = true; first = true } }
+        if first {
+            timer?.cancel()
+            if let output, let stream { try? stream.removeRecordingOutput(output) }
+            _ = finished.wait(timeout: .now() + 15)
+            let done = DispatchSemaphore(value: 0)
+            stream?.stopCapture { _ in done.signal() }
+            _ = done.wait(timeout: .now() + 5)
+            recordersLock.lock(); recorders[id] = nil; recordersLock.unlock()
+        }
+        return info()
+    }
+
+    func info() -> [String: Any] {
+        let bytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+        var r: [String: Any] = ["id": id, "path": path, "window": windowID, "app": app, "title": title, "seconds": Int(Date().timeIntervalSince(started).rounded()), "bytes": bytes, "width": size.w, "height": size.h, "recording": !ended]
+        if let failure { r["error"] = failure }
+        return r
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {}
+    func stream(_ stream: SCStream, didStopWithError error: Error) { failure = failure ?? error.localizedDescription; began.signal(); finished.signal() }
+    func recordingOutputDidStartRecording(_ o: SCRecordingOutput) { began.signal() }
+    func recordingOutput(_ o: SCRecordingOutput, didFailWithError error: Error) { failure = error.localizedDescription; began.signal(); finished.signal() }
+    func recordingOutputDidFinishRecording(_ o: SCRecordingOutput) { finished.signal() }
+}
+
+func record(_ req: [String: Any]) throws -> [String: Any] {
+    switch req["action"] as? String {
+    case "start":
+        try needScreen()
+        let w = try findWindow((req["window"] as? Int) ?? 0)
+        if w.id != 0 { try guardApp(w.pid) }   // as for a picture: the whole display is not one app's
+        guard let path = req["path"] as? String, path.hasPrefix("/"), path.lowercased().hasSuffix(".mp4") else { throw Fail(message: "record start needs path: an absolute path ending in .mp4") }
+        if FileManager.default.fileExists(atPath: path) { throw Fail(message: "\(path) exists already; give another path") }
+        try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let id = String(UUID().uuidString.prefix(8)).lowercased()
+        let r = Recorder(id: id, window: w.id, path: path, fps: max(1, min(60, (req["fps"] as? NSNumber)?.intValue ?? 30)))
+        try r.start(minutes: max(0.1, min(240, (req["minutes"] as? NSNumber)?.doubleValue ?? 30)))
+        recordersLock.lock(); recorders[id] = r; recordersLock.unlock()
+        return ["ok": true].merging(r.info()) { a, _ in a }
+    case "stop":
+        recordersLock.lock(); let all = recorders; recordersLock.unlock()
+        let which = (req["id"] as? String).map { id in all.filter { $0.key == id }.map { $0.value } } ?? Array(all.values)
+        if which.isEmpty { throw Fail(message: (req["id"] as? String).map { "no recording \($0) is running" } ?? "no recording is running") }
+        return ["ok": true, "stopped": which.map { $0.end() }]
+    case "list":
+        recordersLock.lock(); let all = recorders.values.map { $0.info() }; recordersLock.unlock()
+        return ["ok": true, "recordings": all]
+    default: throw Fail(message: "record action is start (window, path, fps?, minutes?), stop (id?) or list")
+    }
 }
 
 // The pointer in three steps, for an owner's hand on a mouse or a finger: the button goes down,
