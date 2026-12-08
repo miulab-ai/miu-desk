@@ -17,8 +17,8 @@ const USAGE = `miu-desk <command>
   handoff --screen [reason] the whole main display: every app on it
   handoff --stream <host:port> [name] [reason]   a screen that streams itself (Miu Bridge's cast socket, through adb forward)
   takeback                 end that hand-off; prints whether the owner pressed "done"
-  record start <app|--screen> [file.mp4] [--fps n] [--minutes m]
-                           record a window (that app's windows only) or the whole main display to an .mp4;
+  record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio]
+                           record a window (that app's windows and sound) or the whole main display (all sound) to an .mp4;
                            without a file it goes to the work folder; stops by itself after m minutes (30)
   record stop [id]         stop it (or all) and print the file, its length and size
   record list              the recordings running now
@@ -32,6 +32,7 @@ const argv = process.argv.slice(2);
 const flag = (...names) => { for (const n of names) { const i = argv.indexOf(n); if (i >= 0) { const v = argv[i + 1]; argv.splice(i, 2); return v; } } return undefined; };
 const timeout = flag("--timeout");
 const fps = flag("--fps"), minutes = flag("--minutes");
+const noAudio = argv.includes("--no-audio") ? (argv.splice(argv.indexOf("--no-audio"), 1), true) : false;
 const inline = flag("-e", "--eval");
 const [cmd, ...rest] = argv;
 
@@ -56,7 +57,7 @@ else if (cmd === "nodejs") {
 } else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; });
 else if (cmd === "record") {
   const [action, target, file] = rest;
-  if (action === "start" && target) await run(async () => record(target, { path: file, ...(fps ? { fps: Number(fps) } : {}), ...(minutes ? { minutes: Number(minutes) } : {}) }));
+  if (action === "start" && target) await run(async () => record(target, { path: file, ...(fps ? { fps: Number(fps) } : {}), ...(minutes ? { minutes: Number(minutes) } : {}), ...(noAudio ? { audio: false } : {}) }));
   else if (action === "stop") await run(async () => stopRecording(target));
   else if (action === "list") await run(recordings);
   else { console.error("usage: miu-desk record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list"); process.exit(2); }

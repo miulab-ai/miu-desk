@@ -125,7 +125,7 @@ const rec = await record("screen");            // or an app name, or a Window fr
 const [file] = await stopRecording(rec.id);    // { path, seconds, bytes, … }
 ```
 
-The video is an .mp4 written by the system while it runs; screenshots and actions go on as usual,
+The video is an .mp4 with the sound the Mac plays (a window's recording: that app's sound; `audio: false` for none), written by the system while it runs; screenshots and actions go on as usual,
 and a script may end while it records (`miu-desk record stop` ends it later). A window's recording
 shows only that app's windows. Without `path` the file goes to the work folder. It stops by itself
 after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [file.mp4]`,

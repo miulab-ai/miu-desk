@@ -370,7 +370,7 @@ export async function takeBack() { const h = await stopHandoff(); return { owner
  * or bundle id (its front window), a Window from app(), or "screen". Does not need the screen lease: it only watches.
  * Returns { id, path, app, width, height }.
  */
-export async function record(target = "screen", { path, fps = 30, minutes = 30, window } = {}) {
+export async function record(target = "screen", { path, fps = 30, minutes = 30, window, audio = true } = {}) {
   let id = 0, label = "screen";
   if (target && typeof target === "object" && "windowId" in target) { id = target.windowId; label = target.app; }
   else if (target !== "screen" && target !== "--screen") {
@@ -380,8 +380,8 @@ export async function record(target = "screen", { path, fps = 30, minutes = 30, 
     id = w.id; label = info.name;
   }
   if (!path) { fs.mkdirSync(OUT, { recursive: true }); path = join(OUT, `recording-${label.replace(/[^\p{L}\p{N}.-]+/gu, "_")}-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}.mp4`); }
-  const r = await desk({ cmd: "record", action: "start", window: id, path: resolve(path), fps, minutes }, 60_000);
-  return { id: r.id, path: r.path, app: r.app, title: r.title, width: r.width, height: r.height, stopsAfterMinutes: minutes };
+  const r = await desk({ cmd: "record", action: "start", window: id, path: resolve(path), fps, minutes, audio }, 60_000);
+  return { id: r.id, path: r.path, app: r.app, title: r.title, width: r.width, height: r.height, audio: r.audio, stopsAfterMinutes: minutes };
 }
 /** Stop one recording (its id) or all; waits until each file is closed. Returns [{ id, path, seconds, bytes, … }]. */
 export async function stopRecording(id) { return (await desk({ cmd: "record", action: "stop", ...(id ? { id } : {}) }, 60_000)).stopped; }
@@ -433,7 +433,7 @@ const HELP = {
   "win.takeBack": "await win.takeBack() -> { ownerPressedDone }: ends the link.",
   "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, minutes }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
   "handOffScreen": "await handOffScreen(reason) -> { handedOff, url, minutes }. Gives the whole main display to the owner: every app on it, and what they open there. await takeBack() ends it.",
-  "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window? }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
+  "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window?, audio?: true }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). Sound is what the Mac plays (for a window: that app\'s sound); audio: false leaves it out. A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
   "stopRecording": "await stopRecording(id?) -> [{ id, path, seconds, bytes }]: stops that recording, or all, and waits until the file is closed. await recordings() lists the running ones.",
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
 };

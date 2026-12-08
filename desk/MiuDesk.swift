@@ -1140,13 +1140,14 @@ func startCast(_ req: [String: Any], _ fd: Int32) {
 // A window or the whole display recorded to an H.264 .mp4 for as long as it runs: ScreenCaptureKit
 // writes the file itself (SCRecordingOutput, macOS 15). The picture is aimed as for a hand-off
 // (see aim()); a window's recording follows it when it moves, at the size it had at the start.
+// Sound is the sound the Mac plays (a window's recording: that app's), unless audio is false.
 // Each recording has an id; `record` with action start, stop or list. One that is not stopped ends
 // by itself after `minutes` (default 30).
 var recorders: [String: Recorder] = [:]
 let recordersLock = NSLock()
 
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOutputDelegate {
-    let id: String, windowID: Int, path: String, fps: Int
+    let id: String, windowID: Int, path: String, fps: Int, audio: Bool
     let queue = DispatchQueue(label: "org.miu.desk.record")
     var stream: SCStream?
     var output: SCRecordingOutput?
@@ -1158,7 +1159,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
     var timer: DispatchSourceTimer?
     var ended = false
 
-    init(id: String, window: Int, path: String, fps: Int) { self.id = id; self.windowID = window; self.path = path; self.fps = fps }
+    init(id: String, window: Int, path: String, fps: Int, audio: Bool) { self.id = id; self.windowID = window; self.path = path; self.fps = fps; self.audio = audio }
 
     func start(minutes: Double) throws {
         let got = DispatchSemaphore(value: 0)
@@ -1169,8 +1170,10 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
         let a = try aim(content, window: windowID, fps: fps, maxSide: 1920)
         bounds = a.bounds; size = (a.config.width, a.config.height)
         app = a.meta["app"] as? String ?? ""; title = a.meta["title"] as? String ?? ""
+        if audio { a.config.capturesAudio = true; a.config.excludesCurrentProcessAudio = true; a.config.sampleRate = 48000; a.config.channelCount = 2 }
         let s = SCStream(filter: a.filter, configuration: a.config, delegate: self)
         try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)   // frames also go here and are dropped; the file is written by the recording output
+        if audio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue) }
         let rc = SCRecordingOutputConfiguration()
         rc.outputURL = URL(fileURLWithPath: path)
         rc.outputFileType = .mp4
@@ -1229,7 +1232,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate, SCRecordingOut
 
     func info() -> [String: Any] {
         let bytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
-        var r: [String: Any] = ["id": id, "path": path, "window": windowID, "app": app, "title": title, "seconds": Int(Date().timeIntervalSince(started).rounded()), "bytes": bytes, "width": size.w, "height": size.h, "recording": !ended]
+        var r: [String: Any] = ["id": id, "path": path, "window": windowID, "app": app, "title": title, "seconds": Int(Date().timeIntervalSince(started).rounded()), "bytes": bytes, "width": size.w, "height": size.h, "audio": audio, "recording": !ended]
         if let failure { r["error"] = failure }
         return r
     }
@@ -1251,7 +1254,7 @@ func record(_ req: [String: Any]) throws -> [String: Any] {
         if FileManager.default.fileExists(atPath: path) { throw Fail(message: "\(path) exists already; give another path") }
         try? FileManager.default.createDirectory(atPath: (path as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
         let id = String(UUID().uuidString.prefix(8)).lowercased()
-        let r = Recorder(id: id, window: w.id, path: path, fps: max(1, min(60, (req["fps"] as? NSNumber)?.intValue ?? 30)))
+        let r = Recorder(id: id, window: w.id, path: path, fps: max(1, min(60, (req["fps"] as? NSNumber)?.intValue ?? 30)), audio: (req["audio"] as? Bool) ?? true)
         try r.start(minutes: max(0.1, min(240, (req["minutes"] as? NSNumber)?.doubleValue ?? 30)))
         recordersLock.lock(); recorders[id] = r; recordersLock.unlock()
         return ["ok": true].merging(r.info()) { a, _ in a }
@@ -1263,7 +1266,7 @@ func record(_ req: [String: Any]) throws -> [String: Any] {
     case "list":
         recordersLock.lock(); let all = recorders.values.map { $0.info() }; recordersLock.unlock()
         return ["ok": true, "recordings": all]
-    default: throw Fail(message: "record action is start (window, path, fps?, minutes?), stop (id?) or list")
+    default: throw Fail(message: "record action is start (window, path, fps?, minutes?, audio?), stop (id?) or list")
     }
 }
 
