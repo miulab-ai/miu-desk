@@ -19,7 +19,7 @@
 import fs from "node:fs";
 import { join, resolve } from "node:path";
 
-import { HOME, RUN, DESK_SOCK, HOLDER, OUT, chord, readJson, rpc } from "./base.mjs";
+import { HOME, RUN, DESK_SOCK, HOLDER, OUT, NAME, chord, readJson, rpc } from "./base.mjs";
 import { startHandoff, stopHandoff } from "./handoff.mjs";
 export { HOME };
 const BROKER = process.env.MIU_DESK_BROKER || "";
@@ -100,7 +100,7 @@ export function findNodes(nodes, sel) {
 const CODES = { not_found: "DESK_NOT_FOUND", no_window: "DESK_NO_WINDOW", timeout: "DESK_TIMEOUT", refused: "DESK_REFUSED", off_limits: "DESK_OFF_LIMITS", password: "DESK_PASSWORD_FIELD" };
 async function desk(req, timeoutMs) {
   const res = await rpc(DESK_SOCK, req, timeoutMs);
-  if (res === null) throw new DeskError(`Miu Desk is not running on this Mac (nothing listens at ${DESK_SOCK}). Install it with desk/install.sh; \`miu-desk status\` says more.`, "DESK_NOT_RUNNING");
+  if (res === null) throw new DeskError(`Miu Desk is not running on this Mac (nothing listens at ${DESK_SOCK}). Install it with desk/install.sh; \`${NAME} status\` says more.`, "DESK_NOT_RUNNING");
   if (!res.ok) throw new DeskError(res.error, CODES[res.code] || "DESK_FAILED");
   return res;
 }
@@ -353,7 +353,7 @@ export async function handOff(name, reason = "", { window, launch = true } = {})
 /** handOff() for the window this holder last worked in (the front window of that app, if that one is gone). */
 export async function handOffLast(reason = "") {
   const last = memory.last;
-  if (!last) throw new DeskError("this holder has not used a window of this Mac yet, so there is none to hand off; name the app: miu-desk handoff <app>", "DESK_NOT_FOUND");
+  if (!last) throw new DeskError(`this holder has not used a window of this Mac yet, so there is none to hand off; name the app: ${NAME} handoff <app>`, "DESK_NOT_FOUND");
   try { return await handOff(last.bundle || last.app, reason, { window: last.window, launch: false }); }
   catch (e) { if (e.code !== "DESK_NOT_FOUND") throw e; return handOff(last.bundle || last.app, reason, { launch: false }); }
 }

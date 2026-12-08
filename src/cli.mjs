@@ -1,5 +1,6 @@
 // `miu-desk`: the command an agent runs from its shell.
 import fs from "node:fs";
+import { named } from "./base.mjs";
 import { HOME, apps, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording } from "./desk.mjs";
 
 const USAGE = `miu-desk <command>
@@ -36,7 +37,7 @@ const [cmd, ...rest] = argv;
 
 const run = async (fn) => { try { const v = await fn(); if (v !== undefined) console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2)); } catch (e) { console.error(e.code ? `${e.code}: ${e.message}` : e.message); process.exitCode = 1; } };
 
-if (cmd === "skill") console.log(fs.readFileSync(new URL("./skill.md", import.meta.url), "utf8"));
+if (cmd === "skill") console.log(named(fs.readFileSync(new URL("./skill.md", import.meta.url), "utf8")));
 else if (cmd === "nodejs") {
   const code = inline ?? (rest[0] ? fs.readFileSync(rest[0], "utf8") : process.stdin.isTTY ? "" : fs.readFileSync(0, "utf8"));
   if (!code.trim()) { console.error("miu-desk nodejs: give a script on stdin, as a file, or with -e"); process.exit(2); }
@@ -63,4 +64,4 @@ else if (cmd === "record") {
 else if (cmd === "status") await run(status);
 else if (cmd === "apps") await run(apps);
 else if (cmd === "done") await run(finish);
-else { console.log(USAGE); if (cmd && cmd !== "help" && cmd !== "--help") process.exitCode = 2; }
+else { console.log(named(USAGE)); if (cmd && cmd !== "help" && cmd !== "--help") process.exitCode = 2; }

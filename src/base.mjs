@@ -6,6 +6,10 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 export const HOME = process.env.MIU_DESK_HOME || join(homedir(), ".miu-desk");
+// The command as the agent types it: a harness that wraps this one (`miu desk`) says so here, and
+// the guide, the usage and the messages then name that.
+export const NAME = process.env.MIU_DESK_NAME || "miu-desk";
+export const named = (text) => NAME === "miu-desk" ? text : String(text).replace(/\bmiu-desk (?=[a-z<-])/g, `${NAME} `);
 export const RUN = join(HOME, "run");
 export const DESK_SOCK = process.env.MIU_DESK_SOCK || join(RUN, "desk.sock");
 export const HOLDER = process.env.MIU_DESK_HOLDER || process.env.MIU_TASK || "manual";
