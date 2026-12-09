@@ -14,7 +14,7 @@
 // Underneath is the Miu Desk helper (desk/MiuDesk.swift), reached over a Unix socket: it reads
 // windows through the accessibility interface, posts input, and takes pictures.
 //
-// A broker is optional. When MIU_DESK_BROKER names a Unix socket (the miumiu daemon's), the
+// A broker is optional. When MIU_DESK_BROKER names a Unix socket (the miu daemon's), the
 // screen is leased through it so only one task acts on it at a time.
 import fs from "node:fs";
 import { join, resolve } from "node:path";
