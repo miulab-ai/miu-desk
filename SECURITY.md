@@ -5,7 +5,7 @@ seriously, and report them privately.
 
 ## Reporting
 
-Use GitHub's "Report a vulnerability" on this repository (Security tab). Please do not open a public
+Write to jin@miulab.ai, or use GitHub's "Report a vulnerability" on this repository (Security tab). Please do not open a public
 issue for a vulnerability. You will get an answer within a few days.
 
 ## What the design promises
