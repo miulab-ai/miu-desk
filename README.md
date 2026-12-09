@@ -38,12 +38,10 @@ Notes · window 4120 "Notes" · 1100×720
 
 ## What it is not
 
-It was first written as `miu-use`: one script layer over Mac apps, an Android phone and browser
-tabs. That layer was removed. A browser built for agents (ego lite) and the phone's own SDK
+It does the Mac and nothing else. A browser built for agents and a phone's own SDK
 ([Miu Bridge](https://github.com/miulab-ai/miu-bridge)) each already have a script interface made
-for agents; a layer on top hid what they could do and added a second thing to learn. Now each
-device has its own tool, and this one does the Mac. What they share is only the hand-off link,
-because a browser window is a window of the Mac like any other.
+for agents, so each device keeps its own tool. What they share is the hand-off link, because a
+browser window is a window of the Mac like any other.
 
 ## What is in here
 
@@ -63,10 +61,10 @@ hand so far on TextEdit, Safari, Feishu and ego lite.
 
 ## Install
 
-Needs Node 20 or later. The Mac backend needs macOS and the Xcode command line tools.
+Needs Node 22 or later. The Mac backend needs macOS and the Xcode command line tools.
 
 ```bash
-git clone <this repository> && cd miu-desk
+git clone https://github.com/miulab-ai/miu-desk && cd miu-desk
 ln -s "$PWD/bin/miu-desk" /usr/local/bin/miu-desk   # or anywhere on PATH
 desk/install.sh                                      # builds and starts the helper
 ```
@@ -193,3 +191,13 @@ it is.
 ```bash
 npm test
 ```
+
+Against a pretend helper and a pretend broker: no grants needed, no real app touched.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report a vulnerability as [SECURITY.md](SECURITY.md) says.
+
+## License
+
+[Apache-2.0](LICENSE)
