@@ -4,79 +4,121 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b0b0e">
 <title>交接</title>
 <style>
-  :root { color-scheme: light dark; --bar: #f4f4f5; --line: #d4d4d8; --ink: #18181b; --dim: #71717a; --go: #16a34a; --on: #2563eb; }
-  @media (prefers-color-scheme: dark) { :root { --bar: #18181b; --line: #3f3f46; --ink: #f4f4f5; --dim: #a1a1aa; } }
+  :root { color-scheme: dark; --bg: #0b0b0e; --glass: rgba(28, 28, 34, .72); --edge: rgba(255, 255, 255, .09); --ink: #f2f2f5; --dim: #a1a1ab; --ok: #34d399; --slow: #fbbf24; --bad: #f87171; --agent: #60a5fa; --you: #f472b6; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; font: 15px/1.4 -apple-system, "PingFang SC", system-ui, sans-serif; color: var(--ink); background: #111; }
-  body { display: flex; flex-direction: column; position: fixed; inset: 0 0 auto 0; }
-  header, footer { background: var(--bar); padding: 6px 10px; display: flex; gap: 8px; align-items: center; flex: none; }
-  header { border-bottom: 1px solid var(--line); padding-top: max(6px, env(safe-area-inset-top)); }
-  footer { border-top: 1px solid var(--line); padding-bottom: max(6px, env(safe-area-inset-bottom)); overflow-x: auto; }
-  @media (hover: hover) and (pointer: fine) { footer { display: none; } body.phone footer { display: flex; } }
-  #shield { position: absolute; left: 12px; right: 12px; top: 12px; z-index: 5; padding: 10px 12px; border-radius: 10px; background: rgba(40, 40, 40, .92); color: #fff; font-size: 14px; display: none; pointer-events: none; }
-  .phone-only { display: none; } body.phone .phone-only { display: inline-block; }
-  #what { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #what small, #meter { color: var(--dim); }
-  #meter { white-space: nowrap; font-size: 12px; font-variant-numeric: tabular-nums; }
-  #stage { flex: 1; min-height: 0; position: relative; overflow: hidden; background: #111; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; cursor: default; }
-  #box { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; background: #000; box-shadow: 0 0 0 1px #333; }
+  html, body { margin: 0; height: 100%; overflow: hidden; overscroll-behavior: none; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif; color: var(--ink); background: var(--bg); }
+  body { position: fixed; inset: 0 0 auto 0; }
+  .glass { background: var(--glass); -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4); border: 1px solid var(--edge); }
+
+  #stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; cursor: default;
+    background: radial-gradient(1200px 700px at 50% -10%, #1b1b24 0%, var(--bg) 60%); }
+  #box { position: absolute; left: 0; top: 0; transform-origin: 0 0; will-change: transform; background: #000; overflow: hidden; box-shadow: 0 0 0 1px rgba(255,255,255,.08), 0 30px 80px rgba(0,0,0,.55); opacity: 0; transition: opacity .35s; }
+  #box.live { opacity: 1; }
   #box > * { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; display: block; }
   #video { object-fit: fill; visibility: hidden; }
   #box.video #video { visibility: visible; }
   #box.video #screen { visibility: hidden; }
+
+  /* The top: where this is, why, and how the line is doing. */
+  #top { position: absolute; left: 50%; top: max(10px, env(safe-area-inset-top)); transform: translateX(-50%); max-width: min(560px, calc(100% - 20px)); display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 12px; border-radius: 16px; z-index: 4; pointer-events: none; }
+  #dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); box-shadow: 0 0 0 3px rgba(255,255,255,.06); transition: background .3s; }
+  #dot.ok { background: var(--ok); } #dot.slow { background: var(--slow); } #dot.bad { background: var(--bad); animation: blink 1s infinite; }
+  @keyframes blink { 50% { opacity: .35; } }
+  #what { min-width: 0; }
+  #name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #why { color: var(--dim); font-size: 12.5px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  #why:empty { display: none; }
+  #line { flex: none; color: var(--dim); font-size: 11.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #many { flex: none; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; background: rgba(251, 191, 36, .16); color: var(--slow); display: none; }
+  #many.show { display: inline-block; }
+
+  /* Who is at the controls. */
+  #who { position: absolute; left: 50%; top: calc(max(10px, env(safe-area-inset-top)) + 62px); transform: translate(-50%, -6px); padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12.5px; z-index: 4; opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  #who.show { opacity: 1; transform: translate(-50%, 0); }
+  #who i { width: 7px; height: 7px; border-radius: 50%; background: var(--agent); animation: blink 1.2s infinite; }
+  #who.you i { background: var(--you); animation: none; }
+
+  /* The dock: a few round buttons, more behind ⋯. */
+  #dock { position: absolute; left: 50%; bottom: max(14px, env(safe-area-inset-bottom)); transform: translateX(-50%); display: flex; gap: 4px; padding: 6px; border-radius: 22px; z-index: 5; max-width: calc(100% - 16px); }
+  #more { position: absolute; left: 50%; bottom: calc(max(14px, env(safe-area-inset-bottom)) + 66px); transform: translateX(-50%) translateY(8px); display: flex; flex-wrap: wrap; justify-content: center; gap: 4px; padding: 6px; border-radius: 18px; z-index: 5; opacity: 0; pointer-events: none; transition: opacity .2s, transform .2s; max-width: calc(100% - 16px); }
+  #more.show { opacity: 1; pointer-events: auto; transform: translateX(-50%); }
+  button { font: inherit; color: var(--ink); background: transparent; border: 0; border-radius: 16px; padding: 6px 10px; min-width: 52px; display: flex; flex-direction: column; align-items: center; gap: 2px; touch-action: manipulation; cursor: pointer; }
+  button svg { width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  button span { font-size: 11px; color: var(--dim); }
+  button:hover { background: rgba(255,255,255,.06); }
+  button:active { background: rgba(255,255,255,.12); }
+  button.on { color: #fff; background: rgba(96, 165, 250, .22); }
+  button.on span { color: #cfe1ff; }
+  #more button { flex-direction: row; min-width: 0; padding: 8px 12px; gap: 6px; }
+  #more button span { font-size: 13px; color: var(--ink); }
+  .phone-only, .touch-only, .sound-only { display: none !important; }
+  body.phone .phone-only, body.touch .touch-only, body.sound .sound-only { display: flex !important; }
+  @media (hover: hover) and (pointer: fine) { body:not(.phone) #dock .touch-only { display: none !important; } }
+
   /* Where typing lands. Invisible, except while an input method is composing: then it shows what is being composed. */
-  #keys { position: absolute; left: 8px; top: 8px; width: 2px; height: 24px; padding: 0; margin: 0; border: 0; outline: 0; resize: none; overflow: hidden; white-space: nowrap; opacity: 0; font: 16px/24px inherit; background: var(--bar); color: var(--ink); caret-color: transparent; pointer-events: none; z-index: 2; }
-  #keys.composing { opacity: 1; width: auto; min-width: 9em; padding: 0 8px; border-radius: 6px; box-shadow: 0 2px 10px #0008; caret-color: auto; }
-  button { font: inherit; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: var(--ink); white-space: nowrap; touch-action: manipulation; }
-  button:active { background: var(--line); }
-  button.on { background: var(--on); border-color: var(--on); color: #fff; }
-  #done { background: var(--go); border-color: var(--go); color: #fff; font-weight: 600; }
-  #tip { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); background: #000a; color: #fff; padding: 6px 12px; border-radius: 999px; font-size: 13px; pointer-events: none; transition: opacity .4s; white-space: nowrap; z-index: 3; }
-  #msg { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; text-align: center; padding: 24px; background: var(--bar); font-size: 17px; z-index: 9; }
+  #keys { position: absolute; left: 8px; top: 8px; width: 2px; height: 26px; padding: 0; margin: 0; border: 0; outline: 0; resize: none; overflow: hidden; white-space: nowrap; opacity: 0; font: 16px/26px inherit; background: var(--glass); color: var(--ink); caret-color: transparent; pointer-events: none; z-index: 6; }
+  #keys.composing { opacity: 1; width: auto; min-width: 9em; padding: 0 10px; border-radius: 10px; box-shadow: 0 6px 20px #000a; caret-color: auto; }
+
+  #tip { position: absolute; left: 50%; bottom: calc(max(14px, env(safe-area-inset-bottom)) + 74px); transform: translateX(-50%); padding: 7px 14px; border-radius: 999px; font-size: 12.5px; pointer-events: none; transition: opacity .4s; white-space: nowrap; z-index: 4; opacity: 0; }
+  #shield { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: min(340px, calc(100% - 40px)); padding: 18px 20px; border-radius: 18px; z-index: 3; display: none; text-align: center; pointer-events: none; }
+  #shield b { display: block; font-size: 15px; margin-bottom: 6px; }
+  #shield p { margin: 0; color: var(--dim); font-size: 13px; }
+  #wait { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; color: var(--dim); z-index: 2; pointer-events: none; transition: opacity .3s; }
+  #wait.gone { opacity: 0; }
+  .spin { width: 26px; height: 26px; border-radius: 50%; border: 2.5px solid rgba(255,255,255,.12); border-top-color: var(--ink); animation: turn .8s linear infinite; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+  #msg { position: fixed; inset: 0; display: none; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 32px; gap: 10px; background: rgba(11, 11, 14, .92); -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); z-index: 9; }
   #msg.show { display: flex; }
+  #msg b { font-size: 18px; }
+  #msg p { margin: 0; color: var(--dim); max-width: 360px; }
 </style>
 </head>
 <body>
-<header>
-  <div id="what">正在连接…</div>
-  <span id="meter"></span>
-  <button id="done">我弄好了</button>
-</header>
 <div id="stage">
   <div id="box"><canvas id="screen" width="2" height="2"></canvas><video id="video" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5-page" disablepictureinpicture></video></div>
+  <div id="wait"><div class="spin"></div><div id="waitText">正在连接…</div></div>
   <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="键盘输入"></textarea>
-  <div id="tip" style="opacity:0"></div>
-  <div id="shield">这一页设了防截屏(比如登录、支付页),所以这里是黑的,点击和按键也传不过去。只有手机本机的屏幕能显示和操作它。</div>
+  <div id="shield" class="glass"><b>这一页看不到</b><p>它设了防截屏(登录、支付页常这样),这里是黑的,点击和按键也传不过去。请让助理把它交到手机本机的屏幕上。</p></div>
 </div>
-<footer>
-  <button class="phone-only" data-key="back">返回</button>
-  <button id="kb">键盘</button>
-  <button data-key="return">回车</button>
-  <button data-key="delete">退格</button>
-  <button data-key="tab">Tab</button>
-  <button data-key="escape">Esc</button>
-  <button data-key="cmd+a">全选</button>
-  <button id="paste">粘贴</button>
-  <button id="fit">还原大小</button>
-</footer>
-<div id="msg"></div>
+<div id="top" class="glass"><i id="dot"></i><div id="what"><div id="name">交接</div><div id="why"></div></div><span id="many"></span><span id="line"></span></div>
+<div id="who" class="glass"><i></i><span id="whoText"></span></div>
+<div id="tip" class="glass"></div>
+<div id="more" class="glass">
+  <button data-key="return"><svg viewBox="0 0 24 24"><path d="M20 5v7a3 3 0 0 1-3 3H6"/><path d="m10 11-4 4 4 4"/></svg><span>回车</span></button>
+  <button data-key="delete"><svg viewBox="0 0 24 24"><path d="M21 5H9l-6 7 6 7h12z"/><path d="m16 9-5 6m0-6 5 6"/></svg><span>退格</span></button>
+  <button data-key="tab"><svg viewBox="0 0 24 24"><path d="M3 12h14m-4-4 4 4-4 4M21 6v12"/></svg><span>Tab</span></button>
+  <button data-key="escape"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg><span>Esc</span></button>
+  <button data-key="cmd+a"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 12h8M8 15h5"/></svg><span>全选</span></button>
+  <button id="paste"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/></svg><span>粘贴</span></button>
+  <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>还原大小</span></button>
+</div>
+<div id="dock" class="glass">
+  <button class="phone-only" data-key="back" title="返回"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span>返回</span></button>
+  <button id="kb" class="touch-only" title="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg><span>键盘</span></button>
+  <button id="sound" class="sound-only" title="声音"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path id="waves" d="M16 9a4 4 0 0 1 0 6m2.5-8.5a7.5 7.5 0 0 1 0 11" style="display:none"/><path id="mute" d="m16 9 5 6m0-6-5 6"/></svg><span>声音</span></button>
+  <button id="extra" title="更多"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/></svg><span>更多</span></button>
+</div>
+<div id="msg"><b id="msgTitle"></b><p id="msgText"></p></div>
 <script>
 (async () => {
   const $ = (id) => document.getElementById(id);
-  const say = (text) => { $("msg").textContent = text; $("msg").classList.add("show"); };
+  const say = (title, text = "") => { $("msgTitle").textContent = title; $("msgText").textContent = text; $("msg").classList.add("show"); };
   const id = location.pathname.split("/")[2];
   const k = new URLSearchParams(location.hash.slice(1)).get("k");
-  if (!k || !window.crypto || !crypto.subtle) return say(!k ? "这个链接不完整（缺少 # 后面的部分）。请让助理重新发一个。" : "这个浏览器打不开加密连接，请换一个浏览器再试。");
+  // #…&relay=1: never connect directly (to try the way through the relay).
+  const relayOnly = new URLSearchParams(location.hash.slice(1)).get("relay") === "1";
+  if (!k) return say("链接不完整", "缺少 # 后面的部分。请让助理重新发一个。");
+  if (!window.crypto || !crypto.subtle) return say("这个浏览器打不开", "它不支持加密连接,请换一个浏览器再试。");
   const raw = Uint8Array.from(atob(k.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
-  let guest = sessionStorage.getItem("guest");
-  if (!guest) { guest = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(18)))).replace(/[+/=]/g, "x"); sessionStorage.setItem("guest", guest); }
   const base = `/h/${id}`;
   const touchy = matchMedia("(pointer: coarse)").matches;
-  let size = { w: 1, h: 1 }, over = false, ws = null, failures = 0;
-  let pc = null, dc = null;   // the direct connection to the Mac, when there is one
+  if (touchy) document.body.classList.add("touch");
+  let size = { w: 1, h: 1 }, over = false, ws = null, failures = 0, everShown = false;
+  let pc = null, dc = null;   // the direct connection, when there is one
 
   async function seal(event) {
     const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -85,8 +127,8 @@
     out.set(iv); out.set(sealed, 12);
     return out;
   }
-  // Input goes straight to the Mac when connected to it, else through the relay. One after
-  // another: sealing takes a moment, and a key must not overtake the one before it.
+  // Input goes straight over when connected directly, else through the relay. One after another:
+  // sealing takes a moment, and a key must not overtake the one before it.
   let line = Promise.resolve();
   function send(event) {
     if (over) return line;
@@ -99,19 +141,23 @@
   const viaRelay = async (event) => { const out = await seal(event); if (ws && ws.readyState === 1) ws.send(out); };
 
   const stage = $("stage"), box = $("box"), canvas = $("screen"), video = $("video"), pen = canvas.getContext("2d"), keys = $("keys");
+  function shown() { if (everShown) return; everShown = true; box.classList.add("live"); $("wait").classList.add("gone"); }
 
-  // ---- where the window sits on the page ----
-  // It is shown whole, at one point to one CSS pixel or smaller to fit; two fingers (or pinching
-  // a trackpad) enlarge it and move it about. `view.z` is that enlargement, x and y its place.
+  // ---- where the screen sits on the page ----
+  // Shown whole, at one point to one CSS pixel or smaller to fit, with room for the bars; two fingers
+  // (or pinching a trackpad) enlarge it and move it about. `view.z` is that enlargement, x and y its place.
   const view = { z: 1, x: 0, y: 0 };
-  let scale = 1;
+  let scale = 1, phoneLike = false;
   function layout() {
     const sw = stage.clientWidth, sh = stage.clientHeight;
-    scale = Math.min(sw / size.w, sh / size.h, 1) * view.z;
+    const padX = sw < 600 ? 8 : 40, padTop = view.z > 1 ? 0 : (sw < 600 ? 68 : 80), padBottom = view.z > 1 ? 0 : (sw < 600 ? 84 : 96);
+    const fit = Math.min((sw - 2 * padX) / size.w, (sh - padTop - padBottom) / size.h, 1);
+    scale = Math.max(0.05, fit) * view.z;
     const cw = size.w * scale, ch = size.h * scale;
     view.x = cw <= sw ? (sw - cw) / 2 : Math.min(0, Math.max(sw - cw, view.x));
-    view.y = ch <= sh ? (sh - ch) / 2 : Math.min(0, Math.max(sh - ch, view.y));
+    view.y = ch <= sh - padTop - padBottom ? padTop + (sh - padTop - padBottom - ch) / 2 : ch <= sh ? (sh - ch) / 2 : Math.min(0, Math.max(sh - ch, view.y));
     box.style.width = `${size.w}px`; box.style.height = `${size.h}px`;
+    box.style.borderRadius = `${(phoneLike ? 22 : 10) / scale}px`;
     box.style.transform = `translate(${view.x}px, ${view.y}px) scale(${scale})`;
   }
   function zoomAt(cx, cy, factor) {
@@ -127,43 +173,153 @@
   fitBody();
   // A screen that takes touches (a phone): one finger goes down, moves and comes up over there as it does here.
   let fingerThrough = false;
-  function phone(on) { if (on === fingerThrough) return; fingerThrough = on; document.body.classList.toggle("phone", on); if (on && touchy) tip("手指直接操作手机 · 双指＝缩放画面", 6000); }
+  function phone(on) { if (on === fingerThrough) return; fingerThrough = on; phoneLike = on; document.body.classList.toggle("phone", on); layout(); if (on && touchy) tip("手指直接操作手机 · 双指缩放画面", 5000); }
   function setSize(w, h) { if (w > 0 && h > 0 && (size.w !== w || size.h !== h)) { size = { w, h }; layout(); } }
+  const LABEL = { phone: "家里的手机", screen: "这台电脑的屏幕", window: "" };
   function title(head) {
-    $("what").innerHTML = "";
-    $("what").append(head.title || head.app || "", Object.assign(document.createElement("small"), { textContent: head.reason ? `　${head.reason}` : "" }));
+    const label = LABEL[head.screen] ?? "";
+    const app = head.title || head.app || "";
+    $("name").textContent = label && app && app !== "手机" ? `${label} · ${app}` : label || app || "交接";
+    $("why").textContent = head.reason || "";
+    document.title = `交接 · ${$("name").textContent}`;
   }
   let tipTimer = 0;
   function tip(text, ms = 4000) { $("tip").textContent = text; $("tip").style.opacity = 1; clearTimeout(tipTimer); tipTimer = setTimeout(() => ($("tip").style.opacity = 0), ms); }
 
-  // ---- how the line is doing, shown small in the header ----
-  const pings = new Map();
-  let lag = null, shown = 0, rate = 0, pingNo = 0, isDirect = false, playing = false;
-  function meter() { $("meter").textContent = lag === null ? "" : `${isDirect ? (playing ? "直连视频" : "直连") : "中转"} · ${lag} ms · ${rate} 帧/秒`; }
-  setInterval(() => { rate = Math.round(shown / 2); shown = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
+  // ---- who is at the controls, how many are watching ----
+  function status(s) {
+    const n = Number(s.viewers) || 0;
+    if (s.source && s.source !== "ok") { $("waitText").textContent = s.source === "waking" ? "手机那头休眠了,正在叫醒…" : "手机那头连不上,正在重试…"; $("wait").classList.remove("gone"); }
+    else if (everShown) $("wait").classList.add("gone");
+    $("many").textContent = `${n} 处在看`;
+    $("many").classList.toggle("show", n > 1);
+    const who = $("who");
+    if (s.agent) { who.className = "glass show"; $("whoText").textContent = "助理正在操作"; }
+    else if (s.owner) { who.className = "glass show you"; $("whoText").textContent = "你在操作 · 助理先停手"; }
+    else who.className = "glass";
+  }
 
-  // ---- video, when the Mac is reached directly ----
+  // ---- how the line is doing ----
+  const pings = new Map();
+  let lag = null, frames = 0, rate = 0, pingNo = 0, isDirect = false, playing = false, lastPong = performance.now();
+  function meter() {
+    const quiet = performance.now() - lastPong > 7000;
+    $("dot").className = quiet ? "bad" : isDirect ? "ok" : "slow";
+    $("line").textContent = quiet ? "重连中" : lag === null ? "" : `${isDirect ? "直连" : "中转"} · ${lag}ms`;
+    $("line").title = `${rate} 帧/秒`;
+  }
+  setInterval(() => { rate = Math.round(frames / 2); frames = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
+
+  // ---- sound: off until asked (browsers allow sound only after a tap) ----
+  let soundOn = false, hasSound = false, audioCtx = null, playhead = 0;
+  function setSound(on) {
+    soundOn = on;
+    $("sound").classList.toggle("on", on);
+    $("waves").style.display = on ? "" : "none";
+    $("mute").style.display = on ? "none" : "";
+    video.muted = !on;
+    if (on) {
+      video.play().catch(() => {});
+      if (!audioCtx && window.AudioContext) audioCtx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+      audioCtx?.resume().catch(() => {});
+      playhead = 0;
+    }
+  }
+  $("sound").onclick = () => { setSound(!soundOn); tip(soundOn ? "声音已打开(只在这里放,手机本身不出声)" : "声音已关", 2500); };
+
+  // ---- video and sound over the direct connection ----
+  const live = new MediaStream();
   function showVideo(on) {
     if (playing === on) return;
     playing = on;
     box.classList.toggle("video", on);
-    if (!on) { whole = false; send({ t: "full" }); }
+    if (on) shown(); else { whole = false; send({ t: "full" }); }
     meter();
   }
-  const perFrame = () => { shown++; if (!playing && video.videoWidth) showVideo(true); if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(perFrame); };
+  const perFrame = () => { frames++; if (!playing && video.videoWidth) showVideo(true); if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(perFrame); };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(perFrame);
-  else video.addEventListener("timeupdate", () => { shown += 8; if (!playing && video.videoWidth) showVideo(true); });
+  else video.addEventListener("timeupdate", () => { frames += 8; if (!playing && video.videoWidth) showVideo(true); });
   function attach(e) {
     try { e.receiver.jitterBufferTarget = 0; } catch {}
     try { e.receiver.playoutDelayHint = 0; } catch {}
-    video.srcObject = e.streams[0] || new MediaStream([e.track]);
+    for (const t of live.getTracks()) if (t.kind === e.track.kind) live.removeTrack(t);
+    live.addTrack(e.track);
+    if (video.srcObject !== live) video.srcObject = live;
+    video.muted = !soundOn;
     video.play().catch(() => {});
-    e.track.onended = () => showVideo(false);
-    send({ t: "keyframe" });
-    setTimeout(() => { if (!playing) send({ t: "keyframe" }); }, 1500);
+    if (e.track.kind === "video") {
+      e.track.onended = () => showVideo(false);
+      send({ t: "keyframe" });
+      setTimeout(() => { if (!playing) send({ t: "keyframe" }); }, 1500);
+    }
   }
 
-  // ---- pictures, when it is not: the whole window first, later only the part that changed ----
+  // ---- video and sound through the relay, decoded here (WebCodecs) ----
+  let vdec = null, vNeedKey = true, lastV = 0, askedKey = 0, adec = null, lastA = 0;
+  const askKey = () => { if (performance.now() - askedKey > 800) { askedKey = performance.now(); send({ t: "keyframe" }); } };
+  function avcCodec(data) {
+    for (let i = 0; i + 7 < data.length; i++) {
+      if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && (data[i + 3] & 0x1f) === 7) {
+        const hex = (b) => b.toString(16).padStart(2, "0");
+        return `avc1.${hex(data[i + 4])}${hex(data[i + 5])}${hex(data[i + 6])}`;
+      }
+    }
+    return null;
+  }
+  function relayVideo(head, data) {
+    if (playing) return;   // the direct video is showing
+    if (!window.VideoDecoder) { $("waitText").textContent = "这个浏览器解不了中转来的视频,请换新版的 Chrome、Edge 或 Safari。"; return; }
+    const gap = lastV && head.v !== lastV + 1;
+    lastV = head.v;
+    if (gap && !head.k) { vNeedKey = true; askKey(); return; }
+    if (vNeedKey && !head.k) { askKey(); return; }
+    if (head.k) {
+      const codec = avcCodec(data);
+      if (codec && (!vdec || vdec.state === "closed" || vdec.codec !== codec)) {
+        try { vdec?.close(); } catch {}
+        vdec = new VideoDecoder({
+          output: (f) => {
+            if (canvas.width !== f.displayWidth || canvas.height !== f.displayHeight) { canvas.width = f.displayWidth; canvas.height = f.displayHeight; }
+            if (!playing) { pen.drawImage(f, 0, 0); frames++; shown(); }
+            f.close();
+          },
+          error: () => { vNeedKey = true; askKey(); },
+        });
+        vdec.codec = codec;
+        vdec.configure({ codec, optimizeForLatency: true });
+      }
+      vNeedKey = false;
+    }
+    if (!vdec || vdec.state !== "configured") { vNeedKey = true; return; }
+    if (vdec.decodeQueueSize > 8) { vNeedKey = true; askKey(); return; }   // falling behind: catch up at the next key frame
+    try { vdec.decode(new EncodedVideoChunk({ type: head.k ? "key" : "delta", timestamp: head.t, data })); } catch { vNeedKey = true; askKey(); }
+  }
+  function relaySound(head, data) {
+    hasSoundNow();
+    if (!soundOn || !audioCtx || playing && live.getAudioTracks().length) return;
+    if (!window.AudioDecoder) return;
+    if (!adec || adec.state === "closed") {
+      adec = new AudioDecoder({
+        output: (a) => {
+          const buf = audioCtx.createBuffer(a.numberOfChannels, a.numberOfFrames, a.sampleRate);
+          for (let c = 0; c < a.numberOfChannels; c++) { const ch = new Float32Array(a.numberOfFrames); a.copyTo(ch, { planeIndex: c, format: "f32-planar" }); buf.copyToChannel(ch, c); }
+          a.close();
+          const now = audioCtx.currentTime;
+          if (playhead < now + 0.03 || playhead > now + 0.4) playhead = now + 0.08;   // late or far ahead: start again, a little ahead
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf; src.connect(audioCtx.destination); src.start(playhead);
+          playhead += buf.duration;
+        },
+        error: () => { adec = null; },
+      });
+      try { adec.configure({ codec: "opus", sampleRate: 48000, numberOfChannels: 2 }); } catch { adec = null; return; }
+    }
+    lastA = head.a;
+    try { adec.decode(new EncodedAudioChunk({ type: "key", timestamp: head.t, data })); } catch {}
+  }
+  function hasSoundNow() { if (!hasSound) { hasSound = true; document.body.classList.add("sound"); } }
+
+  // ---- pictures, for a window of the Mac reached through the relay: the whole window first, later only what changed ----
   let chain = Promise.resolve(), lastN = 0, whole = false;
   function show(data) { chain = chain.then(() => put(data)).catch(() => {}); }
   async function put(data) {
@@ -171,16 +327,25 @@
     const buf = new Uint8Array(data);
     let plain;
     try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
-    catch { over = true; return say("这个链接的密钥不对，打不开画面。请让助理重新发一个。"); }
+    catch { over = true; return say("打不开画面", "这个链接的密钥不对。请让助理重新发一个。"); }
     const len = new DataView(plain.buffer).getUint32(0);
     const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
-    if (head.closed) { over = true; return say(head.closed); }
-    if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; if (sent) { lag = Math.round(performance.now() - sent); meter(); } return; }
+    const body = plain.subarray(4 + len);
+    if (head.closed) { over = true; try { pc?.close(); } catch {} return say("交接结束了", head.closed); }
+    if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; lastPong = performance.now(); if (sent) lag = Math.round(performance.now() - sent); return meter(); }
     if (head.rtc) return introduce(head.rtc);
-    if (head.meta) { setSize(head.meta.w, head.meta.h); phone(head.meta.touch === true); $("shield").style.display = (head.meta.protected || []).length ? "block" : "none"; return title(head.meta); }
+    if (head.status) return status(head.status);
+    if (head.v) return relayVideo(head, body);
+    if (head.a) return relaySound(head, body);
+    if (head.meta) {
+      setSize(head.meta.w, head.meta.h); phone(head.meta.touch === true); title(head.meta);
+      if (head.meta.audio) hasSoundNow();
+      $("shield").style.display = (head.meta.protected || []).length ? "block" : "none";
+      return;
+    }
     if (!head.n || head.n <= lastN) return;   // one that came the slow way after a newer one
     lastN = head.n;
-    const bitmap = await createImageBitmap(new Blob([plain.slice(4 + len)], { type: head.type || "image/jpeg" }));
+    const bitmap = await createImageBitmap(new Blob([body], { type: head.type || "image/jpeg" }));
     const pw = head.pw || bitmap.width, ph = head.ph || bitmap.height;
     const all = !head.patch || (head.patch[0] === 0 && head.patch[1] === 0 && head.patch[2] === pw && head.patch[3] === ph);
     if (canvas.width !== pw || canvas.height !== ph) { if (!all) { whole = false; return send({ t: "full" }); } canvas.width = pw; canvas.height = ph; }
@@ -188,12 +353,12 @@
     if (all) whole = true;
     if (head.patch) pen.drawImage(bitmap, head.patch[0], head.patch[1]); else pen.drawImage(bitmap, 0, 0, pw, ph);
     bitmap.close();
-    if (!playing) shown++;
+    if (!playing) { frames++; shown(); }
     send({ t: "ack", n: head.n });
-    if (!playing) { setSize(head.w, head.h); title(head); }
+    if (!playing) { setSize(head.w, head.h); title({ ...head, screen: head.title ? "window" : "screen" }); }
   }
 
-  // ---- the direct connection: asked for through the relay, sealed; the Mac offers ----
+  // ---- the direct connection: asked for through the relay, sealed; the other end offers ----
   let tries = 0, steps = Promise.resolve();
   function introduce(rtc) {
     const mine = pc;
@@ -208,11 +373,11 @@
     }).catch(() => {});
   }
   function reach() {
-    if (!window.RTCPeerConnection || over) return;
+    if (!window.RTCPeerConnection || over || relayOnly) return;
     try { pc && pc.close(); } catch {}
     dc = null;
     const mine = pc = new RTCPeerConnection({ iceServers: [{ urls: ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"] }] });
-    mine.ontrack = (e) => { if (pc === mine) attach(e); };
+    mine.ontrack = (e) => { if (pc === mine) { attach(e); if (e.track.kind === "audio") hasSoundNow(); } };
     mine.ondatachannel = (ev) => {
       const ch = ev.channel;
       ch.binaryType = "arraybuffer";
@@ -233,37 +398,40 @@
     };
     mine.onicecandidate = (e) => { if (e.candidate) viaRelay({ t: "rtc", cand: e.candidate.toJSON() }); };
     mine.onconnectionstatechange = () => { if (mine.connectionState === "failed" && pc === mine) lost(mine); };
-    viaRelay({ t: "rtc", hello: true });
+    viaRelay({ t: "rtc", hello: true, audio: true });
   }
   function lost(mine) {
     if (pc !== mine) return;
     dc = null; isDirect = false; pc = null;
     try { mine.close(); } catch {}
     showVideo(false);
+    vNeedKey = true; askKey();
     send({ t: "full" });
     if (++tries <= 3) setTimeout(() => { if (!pc && ws && ws.readyState === 1) reach(); }, 2000 * tries);
   }
 
   // ---- the relay: one connection, kept open. It introduces the two ends and carries everything whenever they cannot reach each other ----
-  function frames() {
+  function frames_() {
     if (over) return;
-    const w = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/guest?c=${guest}`);
+    const w = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/guest`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { ws = w; failures = 0; if (!dc) reach(); };
+    w.onopen = () => { ws = w; failures = 0; lastPong = performance.now(); if (!dc) reach(); };
     w.onmessage = (m) => { if (typeof m.data !== "string") show(m.data); };
     w.onclose = (e) => {
       if (ws === w) ws = null;
       if (over) return;
-      if (e.code === 4403) { over = true; return say("这个链接已经在另一个浏览器里打开了。"); }
-      if (e.code === 4404 && ++failures > 5) { over = true; return say("这个链接已经失效了。"); }   // the Mac may be a moment behind the link
-      if (e.code === 4410) { over = true; return say("交接结束了，可以关掉这个页面。"); }
-      if (e.code !== 4404 && ++failures > 20) { over = true; return say("连接断了。请回到聊天里让助理重新发链接。"); }
-      setTimeout(frames, 1000);
+      if (e.code === 4404 && ++failures > 8) { over = true; return say("链接已经失效", "助理那边已经不在用它了。需要的话请让助理重新发一个。"); }   // the Mac may be a moment behind the link
+      if (e.code === 4410) { over = true; return say("交接结束了", "可以关掉这个页面。"); }
+      if (e.code === 4429) { over = true; return say("打开的地方太多了", "这个链接同时开着的页面太多。关掉别处的,再刷新这一页。"); }
+      if (e.code !== 4404 && ++failures > 30) { over = true; return say("连接断了", "请刷新这一页;还不行的话,回到聊天里让助理重新发链接。"); }
+      setTimeout(frames_, Math.min(5000, 600 * failures + 400));
     };
   }
+  addEventListener("online", () => { if (!ws && !over) frames_(); });
+  setInterval(() => { if (!everShown && !over && !/手机那头/.test($("waitText").textContent)) $("waitText").textContent = ws ? "等画面过来…" : "正在连接…"; }, 1500);
 
   // ---- the pointer ----
-  // Where on the remote window a point of the page is, in the window's own points.
+  // Where on the remote screen a point of the page is, in the screen's own points.
   const at = (e) => { const r = box.getBoundingClientRect(); return { x: Math.round((e.clientX - r.left) / r.width * size.w), y: Math.round((e.clientY - r.top) / r.height * size.h) }; };
   const inside = (p) => p.x >= 0 && p.y >= 0 && p.x <= size.w && p.y <= size.h;
   const clamp = (p) => ({ x: Math.max(0, Math.min(size.w, p.x)), y: Math.max(0, Math.min(size.h, p.y)) });
@@ -286,16 +454,19 @@
     roll.dx += dx; roll.dy += dy;
   }
   const placeKeys = (e) => { const r = stage.getBoundingClientRect(); keys.style.left = `${Math.max(4, Math.min(r.width - 160, e.clientX - r.left))}px`; keys.style.top = `${Math.max(4, Math.min(r.height - 32, e.clientY - r.top + 14))}px`; };
+  const closeMore = () => { $("more").classList.remove("show"); $("extra").classList.remove("on"); };
 
   // A mouse: the button goes down, moves and comes up over there as it does here.
   let button = null;
-  // Fingers: a tap is a click, a finger moving scrolls what is under it, a finger held still for
-  // a moment and then moved drags (held and let go: a right click), two fingers enlarge and move the picture.
+  // Fingers: on a phone, a finger goes through as it is. On a window of the Mac: a tap is a click, a
+  // finger moving scrolls what is under it, held still a moment and then moved drags (held and let
+  // go: a right click). Two fingers enlarge and move the picture.
   const fingers = new Map();
   let touch = null, glide = 0;
   stage.addEventListener("pointerdown", (e) => {
     if (over) return;
-    video.paused && video.srcObject && video.play().catch(() => {});
+    closeMore();
+    if (video.paused && video.srcObject) video.play().catch(() => {});
     if (e.pointerType !== "touch") {
       e.preventDefault();
       keys.focus({ preventScroll: true });
@@ -314,7 +485,7 @@
     if (fingers.size === 1 && fingerThrough) {
       const p = at(e);
       touch = { mode: inside(p) ? "finger" : "none", last: p, x: e.clientX, y: e.clientY };
-      if (touch.mode === "finger") { moving = null; mouse("down", p, { count: 1 }); }
+      if (touch.mode === "finger") { moving = null; placeKeys(e); mouse("down", p, { count: 1 }); }
     } else if (fingers.size === 1) {
       const p = at(e);
       touch = { mode: inside(p) ? "tap" : "none", start: p, x: e.clientX, y: e.clientY, t: performance.now(), vx: 0, vy: 0, last: p };
@@ -430,19 +601,19 @@
     }
     if (document.activeElement !== keys) { e.preventDefault(); send({ t: "type", text: e.key }); if (!touchy) keys.focus({ preventScroll: true }); }
   });
-  // Pasting types what is on this device's clipboard into the window over there.
+  // Pasting types what is on this device's clipboard into the screen over there.
   keys.addEventListener("paste", (e) => { e.preventDefault(); const text = (e.clipboardData || window.clipboardData)?.getData("text") || ""; if (text) send({ t: "type", text: text.slice(0, 2000) }); });
 
-  // The buttons of the bar shown on phones and tablets. They do not take the keyboard away.
-  for (const b of document.querySelectorAll("footer button")) b.addEventListener("pointerdown", (e) => e.preventDefault());
+  // The buttons. They do not take the keyboard away.
+  for (const b of document.querySelectorAll("#dock button, #more button")) b.addEventListener("pointerdown", (e) => e.preventDefault());
   for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => send({ t: "key", combo: b.dataset.key });
   $("kb").onclick = () => { if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true }); };
-  $("paste").onclick = async () => { try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板：请先点“键盘”，再用键盘上的粘贴"); } };
-  $("fit").onclick = () => { view.z = 1; layout(); };
-  $("done").onclick = async () => { await send({ t: "done" }); over = true; say("已经交还给助理，可以关掉这个页面。"); };
-  if (touchy) tip("点一下＝点击 · 滑动＝滚动 · 长按再拖＝拖动 · 双指＝缩放", 6000);
-  else keys.focus({ preventScroll: true });
-  frames();
+  $("extra").onclick = () => { const on = !$("more").classList.contains("show"); $("more").classList.toggle("show", on); $("extra").classList.toggle("on", on); };
+  $("paste").onclick = async () => { try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板:点「键盘」,再用键盘上的粘贴"); } };
+  $("fit").onclick = () => { view.z = 1; layout(); closeMore(); };
+  setSound(false);
+  if (!touchy) keys.focus({ preventScroll: true });
+  frames_();
 })();
 </script>
 </body>

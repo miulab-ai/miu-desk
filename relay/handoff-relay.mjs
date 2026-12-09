@@ -6,16 +6,22 @@
 //
 //   GET /h/<id>                    the page
 //   WS  /h/<id>/host               the host. Its first message is {"hostKey": …}, which opens the
-//                                  session (or rejoins it). After that every binary message is sealed
-//                                  and passed on to the guest; the text message "end" ends the hand-off.
-//                                  It is sent {"watching": true|false} and the guest's sealed input.
-//   WS  /h/<id>/guest?c=<guest>    the guest: receives pictures, sends sealed input events.
+//                                  session (or rejoins it). After that each binary message is 4 bytes
+//                                  naming the guest it is for (0: every guest), 1 byte of flags (1: may be
+//                                  dropped when that guest is behind, as a video frame may) and a sealed
+//                                  message, passed on as it is. The text message "end" ends the hand-off.
+//                                  It is sent {"guests": [n, …]} whenever guests come and go, and each
+//                                  guest's sealed messages led by 4 bytes of its number.
+//   WS  /h/<id>/guest              a guest (a browser that opened the link): receives sealed messages,
+//                                  sends sealed input. Any number may be open at once, from any device;
+//                                  each connection is a guest of its own.
 //
 // A WebSocket each way, so a picture or a key press crosses in one direction without waiting for
 // a request to come back. The two ends also use it to set up a direct connection between them
 // (the page allows WebRTC for that); when that works, this process only sees the introduction. No packages: the few lines of the protocol needed are below.
-// The first browser to open a link is the only one served. Nothing is written to disk.
-// Close codes: 4403 not yours, 4404 no such hand-off, 4410 ended.
+// A hand-off lasts as long as its host keeps it (the host ends it when the task it belongs to
+// ends), up to a day. Nothing is written to disk.
+// Close codes: 4403 not yours, 4404 no such hand-off, 4410 ended, 4429 too many open at once.
 import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -24,8 +30,8 @@ const PORT = Number(process.env.PORT ?? 8791);
 const BIND = process.env.BIND ?? "127.0.0.1";
 const PAGE = fs.readFileSync(new URL("./page.html", import.meta.url));
 const ID = /^[A-Za-z0-9_-]{20,64}$/;
-const MAX_FRAME = 3 << 20, MAX_EVENT = 16 << 10;
-const HOST_GONE_MS = 90_000, LIFE_MS = 30 * 60_000;
+const MAX_FRAME = 3 << 20, MAX_EVENT = 64 << 10;
+const HOST_GONE_MS = 5 * 60_000, LIFE_MS = 24 * 60 * 60_000, MAX_GUESTS = 8, BEHIND = 4 << 20;
 
 const sessions = new Map();
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
@@ -97,7 +103,7 @@ function end(id, s) {
   if (s.ended) return;
   s.ended = true;
   s.host?.close(4410);
-  s.guest?.close(4410);
+  for (const g of s.guests.values()) g.close(4410);
   setTimeout(() => sessions.delete(id), 60_000).unref();
 }
 
@@ -107,7 +113,7 @@ setInterval(() => {
     if (s.ended) continue;
     if ((!s.host && now - s.hostGone > HOST_GONE_MS) || now - s.created > LIFE_MS) { end(id, s); continue; }
     s.host?.ping();
-    s.guest?.ping();
+    for (const g of s.guests.values()) g.ping();
   }
 }, 20_000).unref();
 
@@ -139,36 +145,45 @@ server.on("upgrade", (req, socket) => {
         try { hostKey = JSON.parse(msg).hostKey; } catch {}
         if (typeof hostKey !== "string" || hostKey.length < 20) return conn.close(4403);
         let found = sessions.get(id);
-        if (!found) { found = { hostKey: sha(hostKey), host: null, hostGone: 0, guest: null, guestId: null, created: Date.now(), ended: false }; sessions.set(id, found); }
+        if (!found) { found = { hostKey: sha(hostKey), host: null, hostGone: 0, guests: new Map(), next: 1, created: Date.now(), ended: false }; sessions.set(id, found); }
         if (sha(hostKey) !== found.hostKey) return conn.close(4403);
         if (found.ended) return conn.close(4410);
         s = found;
         const old = s.host;
         s.host = conn;
         old?.close(1000);
-        return conn.send(JSON.stringify({ watching: !!s.guest }));
+        return conn.send(guestList(s));
       }
       if (typeof msg === "string") { if (msg === "end") end(id, s); return; }
-      s.guest?.send(msg);   // the host sends the next picture only once the guest has shown one, so nothing piles up here
+      if (msg.length < 5) return;
+      const to = msg.readUInt32BE(0), droppable = (msg[4] & 1) === 1, body = msg.subarray(5);
+      for (const [n, g] of s.guests) {
+        if (to && n !== to) continue;
+        if (droppable && g.socket.writableLength > BEHIND) continue;   // that browser is behind: it will ask for a key frame
+        g.send(body);
+      }
     }, () => { if (s && s.host === conn) { s.host = null; s.hostGone = Date.now(); } });
     return;
   }
 
   const s = sessions.get(id);
-  const guestId = url.searchParams.get("c") || "";
-  const conn = accept(req, socket, MAX_EVENT, (msg) => { if (Buffer.isBuffer(msg) && s && !s.ended) s.host?.send(msg); }, () => {
-    if (s && s.guest === conn) { s.guest = null; s.host?.send(JSON.stringify({ watching: false })); }
+  let n = 0;
+  const conn = accept(req, socket, MAX_EVENT, (msg) => {
+    if (!Buffer.isBuffer(msg) || !s || s.ended || !n) return;
+    const lead = Buffer.alloc(4); lead.writeUInt32BE(n);
+    s.host?.send(Buffer.concat([lead, msg]));
+  }, () => {
+    if (s && n && s.guests.get(n) === conn) { s.guests.delete(n); s.host?.send(guestList(s)); }
   });
   if (!conn) return;
   if (!s) return conn.close(4404);
   if (s.ended) return conn.close(4410);
-  if (!/^[A-Za-z0-9_-]{16,64}$/.test(guestId)) return conn.close(4403);
-  if (s.guestId === null) s.guestId = guestId;
-  if (s.guestId !== guestId) return conn.close(4403);
-  const old = s.guest;
-  s.guest = conn;
-  old?.close(1000);
-  s.host?.send(JSON.stringify({ watching: true }));   // the host answers with a whole picture
+  if (s.guests.size >= MAX_GUESTS) return conn.close(4429);
+  n = s.next++;
+  s.guests.set(n, conn);
+  s.host?.send(guestList(s));   // the host greets the newcomer
 });
+
+function guestList(s) { return JSON.stringify({ guests: [...s.guests.keys()] }); }
 
 server.listen(PORT, BIND, () => console.log(`hand-off relay on http://${BIND}:${PORT}`));

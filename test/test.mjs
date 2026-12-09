@@ -151,54 +151,60 @@ r = await script(`console.log(await finish())`);
 ok("finish releases the screen and forgets the snapshots", r.code === 0 && broker.released.includes("screen") && !fs.existsSync(join(HOME, "run", "desk-t-test.json")), r.out);
 
 // ---- a hand-off link ------------------------------------------------------------------
-// The real relay, a pretend owner's browser (this process), the pretend Mac helper.
+// The real relay, pretend owner's browsers (this process), the pretend Mac helper.
 {
   const crypto = await import("node:crypto");
   const port = 20000 + Math.floor(Math.random() * 20000);
   const relay = spawn(process.execPath, [join(REPO, "relay", "handoff-relay.mjs")], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" });
   await new Promise((f) => setTimeout(f, 600));
-  const relayEnv = { MIU_DESK_RELAY: `http://127.0.0.1:${port}`, MIU_DESK_RELAY_LINK: "https://relay.test", MIU_DESK_HANDOFF_DONE: `printf %s "$MIU_DESK_HOLDER" > "${join(HOME, "done-said")}"` };
+  const told = join(HOME, "events");
+  const relayEnv = { MIU_DESK_RELAY: `http://127.0.0.1:${port}`, MIU_DESK_RELAY_LINK: "https://relay.test", MIU_DESK_HANDOFF_EVENT: `printf '%s %s\\n' "$MIU_DESK_HOLDER" "$MIU_DESK_EVENT" >> "${told}"` };
   r = await cli(["handoff", "Notes", "sign", "in"], "", relayEnv);
   const link = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
-  ok("with a relay configured, a hand-off returns a link for the owner", r.code === 0 && !!link && r.out.includes('"minutes": 15') && mac.requests.some((x) => x.cmd === "activate" && x.window === 7), r.out);
+  ok("with a relay configured, a hand-off returns a link for the owner", r.code === 0 && !!link && r.out.includes('"again": false') && mac.requests.some((x) => x.cmd === "activate" && x.window === 7), r.out);
   const [, id, k] = link || [];
-  const key = Buffer.from(k || "", "base64url"), guest = "g".repeat(20);
+  const key = Buffer.from(k || "", "base64url");
   const sealed = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
   const base = `ws://127.0.0.1:${port}/h/${id}`;
-  let head = null, raw = Buffer.alloc(0);
-  // The host opens the session a moment after handOff returns; like the page, try until it is there.
-  let browser;
-  const open = () => {
-    browser = new WebSocket(`${base}/guest?c=${guest}`);
-    browser.binaryType = "arraybuffer";
-    browser.onerror = () => {};
-    browser.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); };
-    browser.onmessage = (m) => {
-      if (head) return;
-      raw = Buffer.from(m.data);
-      const d = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
-      d.setAuthTag(raw.subarray(raw.length - 16));
-      const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
-      head = { ...JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString()), picture: plain.subarray(4 + plain.readUInt32BE(0)).toString() };
+  // A browser: tries until the host has opened the session, keeps the first picture it gets and every raw message.
+  const browserAt = () => {
+    const b = { head: null, raw: [], closed: null };
+    const open = () => {
+      b.ws = new WebSocket(`${base}/guest`);
+      b.ws.binaryType = "arraybuffer";
+      b.ws.onerror = () => {};
+      b.ws.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); else b.closed = e.code; };
+      b.ws.onmessage = (m) => {
+        const raw = Buffer.from(m.data);
+        b.raw.push(raw);
+        const d = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+        d.setAuthTag(raw.subarray(raw.length - 16));
+        const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
+        const head = JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString());
+        if (head.n && !b.head) b.head = { ...head, picture: plain.subarray(4 + plain.readUInt32BE(0)).toString() };
+      };
     };
+    open();
+    return b;
   };
-  open();
-  for (let i = 0; i < 30 && !head; i++) await new Promise((f) => setTimeout(f, 200));
-  ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", head?.app === "Notes" && head?.w === 800 && head?.picture === "jpeg-bytes" && !raw.includes("jpeg-bytes") && !raw.includes("Notes"), JSON.stringify(head));
-  const otherCode = await new Promise((f) => { const o = new WebSocket(`${base}/guest?c=${"h".repeat(20)}`); o.onclose = (e) => f(e.code); o.onerror = () => {}; setTimeout(() => f(0), 3000); });
-  ok("a second browser is turned away", otherCode === 4403, String(otherCode));
+  const wait = async (cond, ms = 6000) => { for (let i = 0; i < ms / 100 && !cond(); i++) await new Promise((f) => setTimeout(f, 100)); return cond(); };
+  const browser = browserAt();
+  await wait(() => browser.head);
+  ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", browser.head?.app === "Notes" && browser.head?.w === 800 && browser.head?.picture === "jpeg-bytes" && !browser.raw.some((x) => x.includes("jpeg-bytes") || x.includes("Notes")), JSON.stringify(browser.head));
+  const events = () => { try { return fs.readFileSync(told, "utf8"); } catch { return ""; } };
+  ok("opening the link is told to the task", await wait(() => events().includes("t-test opened")), events());
+  const second = browserAt();
+  ok("a second browser (another device) sees it too, and the task is told", await wait(() => second.head) && second.head.picture === "jpeg-bytes" && await wait(() => events().includes("viewers")), events());
   const before = Date.now();
-  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }]) browser.send(sealed(e));
-  for (let i = 0; i < 40 && !mac.requests.some((q) => q.cmd === "type" && q.owner === true); i++) await new Promise((f) => setTimeout(f, 50));
+  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }]) second.ws.send(sealed(e));
+  await wait(() => mac.requests.some((q) => q.cmd === "type" && q.owner === true), 2000);
   ok("the owner's click and typing reach the window as the owner's, promptly", mac.requests.some((q) => q.cmd === "click" && q.x === 40 && q.y === 50 && q.owner === true && q.window === 7) && mac.requests.some((q) => q.cmd === "type" && q.text === "s3cret" && q.owner === true) && Date.now() - before < 1500, `${Date.now() - before}ms`);
-  browser.send(sealed({ t: "done" }));
-  const ended = await new Promise((f) => { browser.onclose = (e) => f(e.code); setTimeout(() => f(0), 3000); });
-  ok("pressing done ends the link", ended === 4410, String(ended));
-  await new Promise((r) => setTimeout(r, 300));
-  const told = (() => { try { return fs.readFileSync(join(HOME, "done-said"), "utf8"); } catch { return null; } })();
-  ok("pressing done runs the configured command, with the holder's name", !!told && told.length > 0, String(told));
+  ok("operating is told to the task, and nothing typed is in what the task is told", await wait(() => events().includes("operating")) && !events().includes("s3cret"), events());
+  r = await cli(["handoff", "Notes", "again"], "", relayEnv);
+  ok("handing off the same window again gives the same link", r.code === 0 && r.out.includes(`/h/${id}#k=${k}`) && r.out.includes('"again": true'), r.out);
   r = await cli(["nodejs"], `const win = await app("Notes")\nconsole.log(await win.takeBack())`, relayEnv);
-  ok("takeBack says the owner pressed done and leaves no hand-off files behind", r.code === 0 && r.out.includes('"ownerPressedDone": true') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
+  ok("takeBack says the owner operated it and leaves no hand-off files behind", r.code === 0 && r.out.includes('"ownerOperated": true') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
+  ok("taking it back closes every open page", await wait(() => browser.closed === 4410 && second.closed === 4410), `${browser.closed} ${second.closed}`);
   relay.kill();
 }
 

@@ -99,15 +99,18 @@ The two ways mix: a point `[x, y]` is accepted wherever `click()` and `dragAndDr
 ## Handing a window to the owner
 
 ```js
-const { url, minutes } = await win.handOff("log in to the bank");
+const { url } = await win.handOff("log in to the bank");
 // … the owner does their part …
-const { ownerPressedDone } = await win.takeBack();
+const { ownerOperated } = await win.takeBack();
 ```
 
 `handOff()` brings the window to the front of the Mac's screen and returns a link. Opened in the
 owner's browser, on any device and from anywhere, the link shows that window live and passes their
-mouse, touch and typing to it; it works in one browser, for `minutes` minutes, and has a "done"
-button. `url` is `null` when no relay is configured. What the owner types is not returned or
+mouse, touch and typing to it. It can be opened again and again, on several devices at once, until
+`takeBack()` (or the end of the task it was made for); handing off the same window again gives the
+same link (`again: true`). There is no "done" button: what the owner does on it (opened it, is
+operating, stopped for a while, closed it) is told to the task (config `handoff.event`), and you
+look at the window to see whether their part is done. `url` is `null` when no relay is configured. What the owner types is not returned or
 logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
 refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its
 window to the owner without the script seeing or operating it; `await takeBack()` ends it.

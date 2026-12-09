@@ -1,25 +1,32 @@
-// A hand-off the owner can take from anywhere: a link that shows one window of this Mac in
-// their browser and passes their clicks and typing back to it.
+// A hand-off the owner can take from anywhere: a link that shows one window of this Mac (or the
+// phone's background display) in their browser and passes their clicks, touches and typing back.
 //
-// Three parties. This file is the host: a small process on the Mac, started by handOff() and
-// stopped by takeBack(). It gets the window from Miu Desk and sends the owner's input back to
-// Miu Desk (needs Node 22 or newer, for its WebSocket).
+// Three parties. This file is the host: a small process on the Mac, started by startHandoff() and
+// stopped by stopHandoff(). It gets the picture from Miu Desk (a window) or from a screen that
+// streams itself (Miu Bridge's cast socket), and sends the owner's input back the same way (needs
+// Node 22 or newer, for its WebSocket).
 //
-// The window and the input go straight between the Mac and the owner's browser when the two can
-// reach each other (WebRTC: on the same network, or through most home routers); the relay then
-// only introduces them. A window of the Mac then goes as video (H.264 from the Mac's hardware
-// encoder, played by the browser's <video>), and input on a data channel beside it. When the two
-// cannot reach each other, the window goes as pictures (the whole of it,
-// then the parts that change), through the relay if need be, which is slower. Direct connections
-// need the optional package node-datachannel.
+// A link is a window onto that screen for as long as the task it was made for lasts, not a
+// one-off: it can be opened again and again, on several devices at once, and closes when the task
+// ends or the agent takes the screen back. Nobody presses "done": what the owner does on it
+// (opened it, operating, has stopped for a while, closed it) is told to the task as it happens
+// (`handoff.event` in config.json), and the agent looks at the screen and decides.
+//
+// Each browser that opens the link reaches this Mac straight when it can (WebRTC: on the same
+// network, or through most home routers); the relay then only introduces them. Video goes as
+// H.264 from the hardware encoder, the phone's sound (the apps on its background display) as Opus,
+// input on a data channel beside them. When a browser cannot reach the Mac, the same video and
+// sound go through the relay as sealed messages, which the page decodes itself (WebCodecs); a
+// window of the Mac then goes as pictures instead (the whole of it, then the parts that change).
+// Direct connections need the optional package node-datachannel.
 //
 // The relay (relay/handoff-relay.mjs, on a machine both sides can reach) passes messages between
-// the host and the owner's browser. Both connect out to it, so the Mac opens no port. Everything
-// is sealed with a key that exists only here and in the part of the link after #, which a
-// browser does not send to any server: the relay sees neither the window nor what is typed. The
-// video is encrypted by WebRTC between the two ends, whose fingerprints cross the relay sealed.
+// the host and the browsers. Both connect out to it, so the Mac opens no port. Everything is
+// sealed with a key that exists only here and in the part of the link after #, which a browser
+// does not send to any server: the relay sees neither the screen nor what is typed. Direct media
+// is encrypted by WebRTC between the two ends, whose fingerprints cross the relay sealed.
 //
-// What the owner types goes to the window as key events. It is not printed, logged or returned,
+// What the owner types goes to the screen as key events. It is not printed, logged or returned,
 // so it never reaches the agent.
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -29,46 +36,71 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HOME, RUN, DESK_SOCK, HOLDER, readJson, rpc } from "./base.mjs";
 
-const MINUTES = 15;
+/** The longest a link stays open, whatever the task does. */
+const MAX_HOURS = 12;
+/** The owner counts as operating until this long after their last touch or key (Miu Bridge holds the agent off as long). */
+const QUIET_MS = 20_000;
+/** A browser gone for this long counts as closed: a reload or a switch of network is not. */
+const GONE_MS = 15_000;
 const file = join(RUN, `handoff-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-/** Where hand-offs meet, and `handoff.done`: a shell command run when the owner presses "done" (it gets MIU_DESK_HOLDER, the task that handed off, so that whatever waits for the owner can be told).
- * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to, `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links. */
+/**
+ * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to,
+ * `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links.
+ * `handoff.event`: a shell command run for what the owner does on a link, with MIU_DESK_HOLDER (the
+ * task that handed off), MIU_DESK_EVENT (opened, operating, idle, closed, viewers) and MIU_DESK_TEXT
+ * (one sentence saying it), so that the task can be told.
+ */
 function relay() {
   const conf = readJson(join(HOME, "config.json"), {})?.handoff || {};
   const base = (process.env.MIU_DESK_RELAY || conf.relay || "").replace(/\/+$/, "");
   const stun = Array.isArray(conf.stun) ? conf.stun : ["stun:stun.miwifi.com:3478", "stun:stun.cloudflare.com:3478"];
-  return base ? { base, stun, onDone: process.env.MIU_DESK_HANDOFF_DONE || (typeof conf.done === "string" ? conf.done : ""), link: (process.env.MIU_DESK_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
+  const onEvent = process.env.MIU_DESK_HANDOFF_EVENT || (typeof conf.event === "string" ? conf.event : "");
+  return base ? { base, stun, onEvent, link: (process.env.MIU_DESK_RELAY_LINK || conf.link || base).replace(/\/+$/, "") } : null;
 }
 
-/** Starts the host for one window of this Mac, or for `stream`: "host:port" of a screen that sends its own
- * video and takes touches (the cast socket of Miu Bridge, through adb forward). Returns { url, minutes }, or null when no relay is configured. */
+/**
+ * Starts the host for one window of this Mac (`window`, 0 for the whole main display), or for
+ * `stream`: "host:port" of a screen that sends its own video and takes touches (the cast socket of
+ * Miu Bridge, through adb forward). The same screen handed off again by the same holder while its
+ * link is open gives the same link. Returns { url, again }, or null when no relay is configured.
+ */
 export async function startHandoff({ window, app, reason = "", stream }) {
   const r = relay();
   if (!r) return null;
+  const was = readJson(file, null);
+  if (was && was.pid && alive(was.pid) && was.window === window && !!was.stream === !!stream && was.relay === r.base) {
+    return { url: `${r.link}/h/${was.id}#k=${was.key}`, again: true };
+  }
   await stopHandoff();
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onDone: r.onDone, holder: HOLDER, window, app, stream, reason, started: Date.now(), done: false };
+  // A stream's source may have gone to sleep by the time someone opens the link: MIU_DESK_STREAM_WAKE is a shell command that brings it back.
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onEvent: r.onEvent, holder: HOLDER, window, app, stream, reason, wake: stream ? process.env.MIU_DESK_STREAM_WAKE || "" : "", started: Date.now(), operated: false };
   fs.mkdirSync(RUN, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
   child.unref();
   fs.writeFileSync(file, JSON.stringify({ ...state, pid: child.pid }), { mode: 0o600 });
-  return { url: `${r.link}/h/${state.id}#k=${state.key}`, minutes: MINUTES };
+  return { url: `${r.link}/h/${state.id}#k=${state.key}`, again: false };
 }
 
-/** Ends the hand-off in progress, if any. Returns { done } (whether the owner pressed "done"), or null. */
-export async function stopHandoff() {
+/**
+ * Ends the hand-off in progress, if any; `why` is what the open pages then say. Returns { operated }
+ * (whether the owner ever touched or typed on it), or null when there was none.
+ */
+export async function stopHandoff(why) {
   const state = readJson(file, null);
   if (!state) return null;
+  if (why) fs.writeFileSync(file, JSON.stringify({ ...state, why }), { mode: 0o600 });
   if (state.pid) {
     try { process.kill(state.pid, "SIGTERM"); } catch {}
-    for (let i = 0; i < 20; i++) { try { process.kill(state.pid, 0); } catch { break; } await sleep(100); }
+    for (let i = 0; i < 20 && alive(state.pid); i++) await sleep(100);
   }
-  const done = readJson(file, state).done === true;
+  const operated = readJson(file, state).operated === true;
   for (const ext of [".json", ".jpg", ".log"]) { try { fs.rmSync(file.replace(/\.json$/, ext), { force: true }); } catch {} }
-  return { done };
+  return { operated };
 }
 
 // ---- the host process -------------------------------------------------------------------
@@ -77,7 +109,6 @@ async function host(path) {
   if (!state) process.exit(1);
   const key = Buffer.from(state.key, "base64url");
   const log = (text) => { try { fs.appendFileSync(path.replace(/\.json$/, ".log"), `${new Date().toISOString()} ${text}\n`); } catch {} };
-
   const seal = (plain) => {
     const iv = crypto.randomBytes(12);
     const c = crypto.createCipheriv("aes-256-gcm", key, iv);
@@ -88,45 +119,93 @@ async function host(path) {
     d.setAuthTag(buf.subarray(buf.length - 16));
     return Buffer.concat([d.update(buf.subarray(12, buf.length - 16)), d.final()]);
   };
-  const frame = (head, picture = Buffer.alloc(0)) => {
+  // A message for the page: 4 bytes of the length of a JSON head, the head, then any bytes (a picture, a frame).
+  const frame = (head, body = Buffer.alloc(0)) => {
     const h = Buffer.from(JSON.stringify(head));
     const n = Buffer.alloc(4);
     n.writeUInt32BE(h.length);
-    return seal(Buffer.concat([n, h, picture]));
+    return seal(Buffer.concat([n, h, body]));
   };
 
-  // One connection out to the relay, kept open: pictures go up it, the owner's input comes down.
-  let ws = null, watching = false, over = false;
-  let pc = null, dc = null;                              // the direct connection, when there is one
-  let seq = 0, acked = 0, needFull = true, lastSend = 0; // pictures sent, pictures the browser has shown
+  // Pictures sent and shown (for a window of the Mac reached through the relay), and the loop that sends them.
+  let seq = 0, acked = 0, needFull = true, lastSend = 0, misses = 0, same = 0;
   let wake = () => {};
   const nap = (ms) => new Promise((r) => { const t = setTimeout(r, ms); wake = () => { clearTimeout(t); r(); }; });
+
+  // ---- the browsers that have the link open: each its own connection ----
+  // n → { pc, dc, video, audio (open tracks: { track, cfg, base }), at (last heard from) }
+  const guests = new Map();
+  let ws = null, over = false;
   const up = () => ws && ws.readyState === 1;
-  const direct = () => { try { return !!dc && dc.isOpen(); } catch { return false; } };
-  // A picture or a notice to the browser: straight to it when connected, else through the relay.
-  // The direct channel carries it in pieces of 16 KB, each led by one byte: 1 on the last piece.
-  const toBrowser = (buf) => {
-    if (direct()) { for (let at = 0; at < buf.length; at += 16000) { const end = Math.min(buf.length, at + 16000); dc.sendMessageBinary(Buffer.concat([Buffer.from([end === buf.length ? 1 : 0]), buf.subarray(at, end)])); } }
-    else if (up()) ws.send(buf);
+  const isOpen = (x) => { try { return !!x && x.isOpen(); } catch { return false; } };
+  // To one browser (n), or every one (0): straight when it is reached directly, else through the relay.
+  // The direct channel carries a message in pieces of 16 KB, each led by one byte: 1 on the last piece.
+  const viaRelay = (n, sealed, droppable = false) => {
+    if (!up()) return;
+    const lead = Buffer.alloc(5);
+    lead.writeUInt32BE(n);
+    lead[4] = droppable ? 1 : 0;
+    ws.send(Buffer.concat([lead, sealed]));
+  };
+  const toGuest = (n, sealed, droppable = false) => {
+    const g = guests.get(n);
+    if (g && isOpen(g.dc)) {
+      for (let at = 0; at < sealed.length; at += 16000) {
+        const end = Math.min(sealed.length, at + 16000);
+        g.dc.sendMessageBinary(Buffer.concat([Buffer.from([end === sealed.length ? 1 : 0]), sealed.subarray(at, end)]));
+      }
+    } else viaRelay(n, sealed, droppable);
+  };
+  const toAll = (sealed, droppable = false) => { for (const n of guests.keys()) toGuest(n, sealed, droppable); };
+
+  // ---- what the owner does, told to the task ----
+  let operated = false, operating = false, lastInput = 0, idleTimer = null, closedTimer = null, everOpened = false;
+  const tell = (event, text) => {
+    log(`event: ${event}`);
+    if (!state.onEvent) return;
+    try { spawn("/bin/sh", ["-c", state.onEvent], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder, MIU_DESK_EVENT: event, MIU_DESK_TEXT: text } }).unref(); }
+    catch (err) { log(`event command: ${err.message}`); }
+  };
+  const ownerActs = () => {
+    lastInput = Date.now();
+    if (!operated) { operated = true; fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), operated: true }), { mode: 0o600 }); }
+    if (!operating) { operating = true; tell("operating", "主人开始在交接页面上操作了。"); broadcastStatus(); }
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      operating = false;
+      broadcastStatus();
+      tell("idle", `主人在交接页面上操作过,已经停手 ${QUIET_MS / 1000} 秒(页面还开着)。看一下屏幕,判断他要做的做完没有。`);
+    }, QUIET_MS);
+  };
+  const viewersChanged = (before, now) => {
+    if (now > 0) clearTimeout(closedTimer);
+    if (before === 0 && now > 0) {
+      if (!everOpened) tell("opened", "主人打开了交接页面。");
+      everOpened = true;
+    }
+    if (now > before && now >= 2) tell("viewers", `交接页面现在有 ${now} 处同时开着(拿到链接的人都能看、能操作)。`);
+    if (now === 0 && before > 0) {
+      clearTimeout(closedTimer);
+      closedTimer = setTimeout(() => {
+        if (guests.size) return;
+        tell("closed", operated ? "主人关掉了交接页面(他操作过)。看一下屏幕,判断他要做的做完没有。" : "主人打开过交接页面,没有操作就关掉了。");
+      }, GONE_MS);
+    }
   };
 
-  const finish = async (message, done = false) => {
+  const finish = async (message) => {
     if (over) return;
     over = true;
-    if (done) {
-      fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), done: true }), { mode: 0o600 });
-      if (state.onDone) { try { spawn("/bin/sh", ["-c", state.onDone], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder } }).unref(); } catch (err) { log(`done command: ${err.message}`); } }
-    }
-    try { toBrowser(frame({ closed: message })); if (up()) { ws.send(frame({ closed: message })); ws.send("end"); } await sleep(500); } catch {}
+    try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
     log(`over: ${message}`);
     process.exit(0);
   };
-  process.on("SIGTERM", () => finish(`助理已经接回${state.window === 0 ? "屏幕" : "这个窗口"}，可以关掉这个页面。`));
-  setTimeout(() => finish("这个链接过期了。需要的话请让助理重新发一个。"), MINUTES * 60_000);
+  process.on("SIGTERM", () => finish(readJson(path, state).why || `助理已经收回${state.window === 0 ? "屏幕" : state.stream ? "手机" : "这个窗口"},可以关掉这个页面。`));
+  setTimeout(() => finish(`这个链接开了 ${MAX_HOURS} 个小时,已经关掉。需要的话请让助理重新发一个。`), MAX_HOURS * 3600_000);
 
   // ---- what is shown and operated: one window of this Mac, or a screen that streams itself ----
   const shot = path.replace(/\.json$/, ".jpg");
-  let cast = null, videoOn = false, meta = null;
+  let cast = null, meta = null, agentAt = 0;
   // To a stream, one JSON line per action on the connection the video comes by; without video, nowhere.
   const line = (o) => { if (!cast) return { ok: false, error: "no video connection" }; try { cast.write(JSON.stringify(o) + "\n"); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; } };
   const finger = (phase, x, y) => line({ t: "touch", phase, x, y });
@@ -151,8 +230,12 @@ async function host(path) {
     type: (e) => desk({ cmd: "type", text: e.text }),
     key: (e) => desk({ cmd: "key", combo: e.combo }),
   };
+  let source = "ok";   // the screen's own connection: ok, waking (its source is being woken), lost
+  const status = () => ({ status: { viewers: guests.size, owner: operating, agent: Date.now() - agentAt < 4000, source } });
+  const broadcastStatus = () => toAll(frame(status()));
+  const sendMeta = (n) => { if (!meta) return; const m = frame({ meta: { ...meta, app: state.app, reason: state.reason, screen: state.stream ? "phone" : state.window === 0 ? "screen" : "window", ...(state.window === 0 ? { title: "" } : {}) } }); n ? toGuest(n, m) : toAll(m); };
 
-  // The owner's input, in the order it was made.
+  // The owner's input, in the order it was made, from whichever browser.
   const queue = [];
   let busy = false;
   const pump = async () => {
@@ -165,35 +248,32 @@ async function host(path) {
       if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
       else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
       else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)), pixels: e.pixels === true });
-      else if (e.t === "mouse") {
-        const m = { phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) };
-        out = await target.mouse(m);
-      }
+      else if (e.t === "mouse") out = await target.mouse({ phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) });
       else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
       else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
-      else if (e.t === "done") return finish("已经交还给助理，可以关掉这个页面。", true);
       if (out && !out.ok) log(`${e.t} refused: ${out.error}`);   // never the text that was typed
-      wake();   // look again now, not at the next tick
+      wake();
     }
     busy = false;
   };
 
-  // The direct connection. The browser asks for it and this end offers, through the relay and
-  // sealed like everything else, so only the holder of the link can be the other end. It carries
-  // a data channel (input, notices, pictures) and, for a window of the Mac, a video track.
+  // ---- the video (and the phone's sound), from Miu Desk (see Caster there) or the stream ----
+  // Both send the same frames: 4 bytes of length, a kind (M meta, V video, A sound, S status, E error), the payload.
+  // One connection whatever the number of browsers; every frame goes to each: onto its tracks when it
+  // is reached directly, else sealed through the relay for the page to decode. Started while anyone
+  // watches who needs it (a stream: everyone; a window: those reached directly), stopped when nobody does.
   let ndc = null;
   try { ndc = (await import("node-datachannel")).default; } catch { log("node-datachannel is not installed: no direct connections, everything goes through the relay"); }
-  const sendMeta = () => { if (meta) toBrowser(frame({ meta: { ...meta, app: state.app, reason: state.reason, ...(state.window === 0 ? { title: "" } : {}) } })); };
-  const stopCast = () => { const c = cast; cast = null; videoOn = false; try { c?.destroy(); } catch {} };
-  // The video of the window, from Miu Desk (see Caster there), or of the stream, onto the track, one frame at a time.
-  // Both send the same frames: 4 bytes of length, a kind (M meta, V video, E error), the payload.
   const [streamHost, streamPort] = String(state.stream || "").split(/:(?=\d+$)/);
-  const startCast = (track, cfg, mine) => {
-    stopCast();
+  let vseq = 0, aseq = 0, frames = 0, flowing = false;
+  const needsCast = () => [...guests.values()].some((g) => state.stream || g.video);
+  const stopCast = () => { const c = cast; cast = null; flowing = false; try { c?.destroy(); } catch {} };
+  const keyFrame = () => { if (state.stream) line({ t: "k" }); else try { cast?.write("k"); } catch {} };
+  const startCast = () => {
+    if (cast || over) return;
     const sock = cast = state.stream ? net.connect({ host: streamHost, port: Number(streamPort) }) : net.connect(DESK_SOCK);
-    const base = crypto.randomBytes(4).readUInt32BE();
-    let buf = Buffer.alloc(0), frames = 0;
-    sock.on("connect", () => sock.write(JSON.stringify(state.stream ? { fps: 30, bitrate: 4_000_000, maxSide: 1600 } : { cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
+    let buf = Buffer.alloc(0);
+    sock.on("connect", () => sock.write(JSON.stringify(state.stream ? { fps: 30, bitrate: 3_000_000, maxSide: 1600, audio: true } : { cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
     sock.on("data", (d) => {
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       while (buf.length >= 5) {
@@ -201,69 +281,129 @@ async function host(path) {
         if (buf.length < 4 + len) break;
         const kind = buf[4], body = buf.subarray(5, 4 + len);
         buf = buf.subarray(4 + len);
-        if (cast !== sock || pc !== mine) continue;
+        if (cast !== sock) continue;
         try {
-          if (kind === 77) { meta = JSON.parse(body.toString()); sendMeta(); }
-          else if (kind === 69) { log(`video: ${JSON.parse(body.toString()).error}`); }
-          else if (kind === 86 && track.isOpen()) {
-            cfg.timestamp = (base + Math.round(Number(body.readBigUInt64BE(1)) * 0.09)) >>> 0;
-            track.sendMessageBinary(body.subarray(9));
-            if (!videoOn) { videoOn = true; log("video is flowing"); }
-            if (++frames % 900 === 0) log(`video: ${frames} frames`);
-          }
+          if (kind === 77) { meta = JSON.parse(body.toString()); sendMeta(0); }
+          else if (kind === 83) { agentAt = Date.now(); broadcastStatus(); setTimeout(broadcastStatus, 4100); }
+          else if (kind === 69) log(`video: ${JSON.parse(body.toString()).error}`);
+          else if (kind === 86) media(true, body);
+          else if (kind === 65) media(false, body);
         } catch (err) { log(`video: ${err.message}`); }
       }
     });
-    const gone = () => { if (cast === sock) { cast = null; videoOn = false; needFull = true; acked = seq; wake(); } };
+    // Through adb forward a source that is not there still "connects", then closes without a word.
+    let heard = false;
+    sock.on("data", () => { heard = true; if (source !== "ok") { source = "ok"; broadcastStatus(); } });
+    const gone = () => { if (cast === sock) { if (state.stream && !heard) revive(); cast = null; flowing = false; gop = []; needFull = true; acked = seq; wake(); if (needsCast() && !over) setTimeout(startCast, 1500); } };
     sock.on("error", gone);
     sock.on("close", gone);
   };
-  const keyFrame = () => { if (state.stream) line({ t: "k" }); else try { cast?.write("k"); } catch {} };
+  // The source is not there (the phone's helper rests after a while unused): wake it, at most every 20 s.
+  let wokeAt = 0;
+  const revive = () => {
+    if (source === "ok") { source = state.wake ? "waking" : "lost"; broadcastStatus(); }
+    if (!state.wake || Date.now() - wokeAt < 20_000) return;
+    wokeAt = Date.now();
+    log("the stream is not there: waking its source");
+    try { spawn("/bin/sh", ["-c", state.wake], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder } }).unref(); } catch (err) { log(`wake: ${err.message}`); }
+  };
+  const keepCast = () => { if (needsCast()) startCast(); else if (cast) stopCast(); };
 
-  const introduce = (e) => {
-    if (!ndc) return;
-    try {
-      if (e.hello) {
-        try { pc?.close(); } catch {}
-        dc = null;
-        stopCast();
-        const mine = pc = new ndc.PeerConnection("host", { iceServers: state.stun || [], disableAutoNegotiation: true });
-        mine.onLocalDescription((sdp, type) => { if (up()) ws.send(frame({ rtc: { desc: { sdp, type } } })); });
-        mine.onLocalCandidate((candidate, mid) => { if (up()) ws.send(frame({ rtc: { cand: { candidate, sdpMid: mid } } })); });
-        mine.onStateChange((s) => { if (pc === mine && (s === "failed" || s === "closed" || s === "disconnected")) { stopCast(); needFull = true; acked = seq; wake(); } });
-        if (e.video !== false) {
-          const ssrc = 1 + crypto.randomBytes(3).readUIntBE(0, 3);
-          const video = new ndc.Video("video", "SendOnly");
-          video.addH264Codec(96);
-          video.addSSRC(ssrc, "miu", "miu", "window");
-          const track = mine.addTrack(video);
-          const cfg = new ndc.RtpPacketizationConfig(ssrc, "miu", 96, 90000);
-          const packetizer = new ndc.H264RtpPacketizer("StartSequence", cfg);
-          packetizer.addToChain(new ndc.RtcpSrReporter(cfg));
-          packetizer.addToChain(new ndc.RtcpNackResponder());
-          track.setMediaHandler(packetizer);
-          track.onOpen(() => { if (pc === mine) startCast(track, cfg, mine); });
-          track.onClosed(() => { if (pc === mine) stopCast(); });
-        }
-        const ch = mine.createDataChannel("h");
-        ch.onMessage((m) => { if (typeof m !== "string") incoming(Buffer.from(m)); });
-        ch.onClosed(() => { if (dc === ch) { dc = null; needFull = true; acked = seq; log("direct connection closed, back to the relay"); stopCast(); wake(); } });
-        ch.onOpen(() => { if (pc !== mine) return; dc = ch; needFull = true; acked = seq; log("direct connection open"); sendMeta(); wake(); });
-        mine.setLocalDescription("offer");
-      } else if (e.desc && pc) pc.setRemoteDescription(String(e.desc.sdp), String(e.desc.type));
-      else if (e.cand && pc) pc.addRemoteCandidate(String(e.cand.candidate), String(e.cand.sdpMid ?? "0"));
-    } catch (err) { log(`direct connection: ${err.message}`); }
+  // The frames since the last key frame: a still screen sends no new frame, so a browser that comes
+  // late (or lost some) is given these at once instead of waiting for the screen to change.
+  let gop = [];
+  const replay = (n) => {
+    const g = guests.get(n);
+    if (!g || !gop.length) return;
+    if (g.video && isOpen(g.video.track)) {
+      for (const f of gop) { g.video.cfg.timestamp = (g.video.base + Math.round(f.us * 0.09)) >>> 0; try { g.video.track.sendMessageBinary(f.data); } catch {} }
+    } else if (state.stream) for (const f of gop) viaRelay(n, frame({ v: f.seq, k: f.key, t: f.us }, f.data));
   };
 
-  // Something sealed from the browser, by either way.
-  function incoming(buf) {
+  // One video frame (1 byte key, 8 bytes µs, H.264) or sound packet (1 byte, 8 bytes µs, Opus), to every browser.
+  function media(isVideo, body) {
+    const us = Number(body.readBigUInt64BE(1)), data = body.subarray(9), key = isVideo && body[0] === 1;
+    if (isVideo && !flowing) { flowing = true; log("video is flowing"); }
+    if (isVideo && ++frames % 900 === 0) log(`video: ${frames} frames`);
+    const seq = isVideo ? ++vseq : ++aseq;
+    if (isVideo) {
+      if (key) gop = [];
+      if (key || (gop.length && gop.length < 300)) gop.push({ seq, key, us, data: Buffer.from(data) });
+      else gop = [];
+    }
+    let sealed = null;
+    for (const [n, g] of guests) {
+      const t = isVideo ? g.video : g.audio;
+      if (t && isOpen(t.track)) {
+        t.cfg.timestamp = (t.base + Math.round(us * (isVideo ? 0.09 : 0.048))) >>> 0;
+        try { t.track.sendMessageBinary(data); } catch {}
+      } else if (state.stream && !g.video) {
+        // Through the relay, for the page to decode itself. Video may be dropped for a browser that is behind: it then waits for a key frame.
+        sealed ??= frame(isVideo ? { v: seq, k: key, t: us } : { a: seq, t: us }, data);
+        viaRelay(n, sealed, true);
+      }
+    }
+  }
+
+  // ---- the direct connection of one browser: it asks through the relay, sealed; this end offers ----
+  const introduce = (n, e) => {
+    const g = guests.get(n);
+    if (!ndc || !g) return;
+    try {
+      if (e.hello) {
+        drop(g);
+        const mine = g.pc = new ndc.PeerConnection(`host-${n}`, { iceServers: state.stun || [], disableAutoNegotiation: true });
+        mine.onLocalDescription((sdp, type) => viaRelay(n, frame({ rtc: { desc: { sdp, type } } })));
+        mine.onLocalCandidate((candidate, mid) => viaRelay(n, frame({ rtc: { cand: { candidate, sdpMid: mid } } })));
+        mine.onStateChange((s) => { if (g.pc === mine && (s === "failed" || s === "closed" || s === "disconnected")) { drop(g); needFull = true; wake(); keepCast(); } });
+        const track = (audio) => {
+          const ssrc = 1 + crypto.randomBytes(3).readUIntBE(0, 3);
+          const m = audio ? new ndc.Audio("audio", "SendOnly") : new ndc.Video("video", "SendOnly");
+          if (audio) m.addOpusCodec(111); else m.addH264Codec(96);
+          m.addSSRC(ssrc, "miu", "miu", audio ? "sound" : "screen");
+          const t = mine.addTrack(m);
+          const cfg = new ndc.RtpPacketizationConfig(ssrc, "miu", audio ? 111 : 96, audio ? 48000 : 90000);
+          const p = audio ? new ndc.RtpPacketizer(cfg) : new ndc.H264RtpPacketizer("StartSequence", cfg);
+          p.addToChain(new ndc.RtcpSrReporter(cfg));
+          p.addToChain(new ndc.RtcpNackResponder());
+          t.setMediaHandler(p);
+          const mineTrack = { track: t, cfg, base: crypto.randomBytes(4).readUInt32BE() };
+          t.onOpen(() => {
+            if (g.pc !== mine) return;
+            if (audio) g.audio = mineTrack; else { g.video = mineTrack; keepCast(); keyFrame(); replay(n); }
+          });
+          t.onClosed(() => { if (audio) { if (g.audio === mineTrack) g.audio = null; } else if (g.video === mineTrack) { g.video = null; keepCast(); } });
+        };
+        if (e.video !== false) track(false);
+        if (e.audio && state.stream) track(true);
+        const ch = mine.createDataChannel("h");
+        ch.onMessage((m) => { if (typeof m !== "string") incoming(n, Buffer.from(m)); });
+        ch.onClosed(() => { if (g.dc === ch) { g.dc = null; needFull = true; log(`browser ${n}: direct connection closed, back to the relay`); wake(); } });
+        ch.onOpen(() => { if (g.pc !== mine) return; g.dc = ch; log(`browser ${n}: direct connection open`); sendMeta(n); toGuest(n, frame(status())); needFull = true; wake(); });
+        mine.setLocalDescription("offer");
+      } else if (e.desc && g.pc) g.pc.setRemoteDescription(String(e.desc.sdp), String(e.desc.type));
+      else if (e.cand && g.pc) g.pc.addRemoteCandidate(String(e.cand.candidate), String(e.cand.sdpMid ?? "0"));
+    } catch (err) { log(`browser ${n}: direct connection: ${err.message}`); }
+  };
+  function drop(g) {
+    const pc = g.pc;
+    g.pc = null; g.dc = null; g.video = null; g.audio = null;
+    try { pc?.close(); } catch {}
+  }
+
+  // Something sealed from a browser, by either way.
+  function incoming(n, buf) {
     let e;
     try { e = JSON.parse(open(buf).toString()); } catch { return; }   // not sealed with our key
+    const g = guests.get(n);
+    if (g) g.at = Date.now();
     if (e.t === "ack") { acked = Math.max(acked, Math.min(seq, Number(e.n) || 0)); return wake(); }
     if (e.t === "full") { needFull = true; acked = seq; return wake(); }
-    if (e.t === "ping") return toBrowser(frame({ pong: Number(e.n) || 0, direct: direct() }));
-    if (e.t === "rtc") return introduce(e);
-    if (e.t === "keyframe") return keyFrame();
+    if (e.t === "ping") return toGuest(n, frame({ pong: Number(e.n) || 0, direct: isOpen(g?.dc) }));
+    if (e.t === "rtc") return introduce(n, e);
+    if (e.t === "keyframe") { keyFrame(); return replay(n); }
+    if (!["click", "drag", "scroll", "mouse", "type", "key"].includes(e.t)) return;
+    if (!(e.t === "mouse" && e.phase === "move")) ownerActs();
     // A pointer on the move, or a finger scrolling: only where it has got to matters.
     const tail = queue[queue.length - 1];
     if (tail && e.t === "mouse" && e.phase === "move" && tail.t === "mouse" && tail.phase === "move") { queue[queue.length - 1] = e; return; }
@@ -278,8 +418,22 @@ async function host(path) {
     w.binaryType = "arraybuffer";
     w.onopen = () => { w.send(JSON.stringify({ hostKey: state.hostKey })); ws = w; needFull = true; acked = seq; wake(); };
     w.onmessage = (m) => {
-      if (typeof m.data !== "string") return incoming(Buffer.from(m.data));
-      try { const c = JSON.parse(m.data); if (typeof c.watching === "boolean") { watching = c.watching; if (watching) { needFull = true; acked = seq; } wake(); } } catch {}
+      if (typeof m.data !== "string") { const b = Buffer.from(m.data); if (b.length > 4) incoming(b.readUInt32BE(0), b.subarray(4)); return; }
+      let c;
+      try { c = JSON.parse(m.data); } catch { return; }
+      if (!Array.isArray(c.guests)) return;
+      const before = guests.size;
+      const now = new Set(c.guests.map(Number));
+      for (const [n, g] of guests) if (!now.has(n)) { drop(g); guests.delete(n); }
+      for (const n of now) if (!guests.has(n)) {
+        guests.set(n, { pc: null, dc: null, video: null, audio: null, at: Date.now() });
+        sendMeta(n);
+        if (state.stream) { keyFrame(); replay(n); }   // a browser decoding through the relay starts at a key frame
+        needFull = true; acked = seq;
+      }
+      if (guests.size !== before) { viewersChanged(before, guests.size); broadcastStatus(); }
+      keepCast();
+      wake();
     };
     w.onerror = () => {};
     w.onclose = (e) => {
@@ -291,17 +445,15 @@ async function host(path) {
   };
   connect();
 
-  // Pictures, while no video is flowing: all of the window once, then only what changed. At most two are on their way at a
-  // time: the next waits until the browser says it has shown one, so a slow line shows fewer
-  // pictures instead of older ones.
-  let misses = 0, same = 0;
+  // Pictures of a window of the Mac, for the browsers not getting its video: all of the window once,
+  // then only what changed. At most two are on their way at a time: the next waits until a browser
+  // says it has shown one, so a slow line shows fewer pictures instead of older ones.
+  const wantPictures = () => !state.stream && [...guests.values()].some((g) => !g.video);
   while (!over) {
-    if (!up() && !direct()) { await nap(300); continue; }
-    if (!watching && !direct()) { await nap(1000); continue; }
-    if (videoOn || state.stream) { await nap(500); continue; }
+    if (!up() || !wantPictures()) { await nap(500); continue; }
     if (seq - acked >= 2) {
       if (Date.now() - lastSend < 4000) { await nap(40); continue; }
-      acked = seq; needFull = true;   // the browser went quiet: start over with a whole picture
+      acked = seq; needFull = true;   // the browsers went quiet: start over with a whole picture
     }
     const full = needFull;
     const res = await target.look(full);
@@ -312,12 +464,11 @@ async function host(path) {
       continue;
     }
     misses = 0;
-    let changed = !res.same, picture = null;
-    if (changed) {
+    let picture = null;
+    if (!res.same) {
       try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
-    }
-    if (changed) {
-      toBrowser(frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: state.window === 0 ? "" : res.title, reason: state.reason, type: target.type }, picture));
+      const sealed = frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: state.window === 0 ? "" : res.title, reason: state.reason, type: target.type }, picture);
+      for (const [n, g] of guests) if (!g.video) toGuest(n, sealed);
       needFull = false; lastSend = Date.now(); same = 0;
     } else same++;
     await nap(same < 40 ? 30 : 250);

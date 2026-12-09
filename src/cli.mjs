@@ -16,7 +16,7 @@ const USAGE = `miu-desk <command>
   handoff --last [reason]  the same for the window this holder last worked in
   handoff --screen [reason] the whole main display: every app on it
   handoff --stream <host:port> [name] [reason]   a screen that streams itself (Miu Bridge's cast socket, through adb forward)
-  takeback                 end that hand-off; prints whether the owner pressed "done"
+  takeback [message]       end that hand-off (open pages show the message); prints whether the owner ever operated it
   record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio]
                            record a window (that app's windows and sound) or the whole main display (all sound) to an .mp4;
                            without a file it goes to the work folder; stops by itself after m minutes (30)
@@ -51,10 +51,10 @@ else if (cmd === "nodejs") {
     if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error("usage: miu-desk handoff --stream <host:port> [name] [reason]");
     const { startHandoff } = await import("./handoff.mjs");
     const link = await startHandoff({ stream: rest[1], app: rest[2] || "手机", reason: rest.slice(3).join(" ") });
-    return { handedOff: rest[2] || "手机", url: link?.url ?? null, minutes: link?.minutes ?? null };
+    return { handedOff: rest[2] || "手机", url: link?.url ?? null, again: link?.again === true };
   });
   else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
-} else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; });
+} else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(rest.join(" ") || undefined); return { ownerOperated: h?.operated === true, hadLink: !!h }; });
 else if (cmd === "record") {
   const [action, target, file] = rest;
   if (action === "start" && target) await run(async () => record(target, { path: file, ...(fps ? { fps: Number(fps) } : {}), ...(minutes ? { minutes: Number(minutes) } : {}), ...(noAudio ? { audio: false } : {}) }));

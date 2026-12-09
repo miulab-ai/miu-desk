@@ -125,7 +125,10 @@ A phone plugged into this Mac by USB can be handed off too. [Miu Bridge](https:/
 serves its background screen as video on a socket that adb reaches
 (`adb forward tcp:0 localabstract:miubridge-cast`), and `miu-desk handoff --stream 127.0.0.1:<port>`
 puts that on the same page: one finger there is one finger on the phone, and a 返回 button is Back.
-The phone's video only goes over a direct connection; there are no pictures through the relay.
+The phone sends its own H.264 video and the Opus sound of the apps on that screen (they never
+sound on the phone's speaker). Over a direct connection they are a video and an audio track;
+through the relay the page decodes them itself (WebCodecs). If the phone's side has gone to
+sleep when the link is opened, `MIU_DESK_STREAM_WAKE` (a shell command) is run to wake it.
 
 ```json
 { "handoff": { "relay": "https://relay.example.com" } }
@@ -147,13 +150,20 @@ The phone's video only goes over a direct connection; there are no pictures thro
   Through the relay that is as fast as the relay's line allows.
 - Pictures, input and the introduction are sealed with a key that exists on the Mac and in the part of the link after
   `#`, which browsers do not send to servers. The relay passes on what it cannot read.
-- A link is for one window, works in the first browser that opens it, and ends after 15 minutes, on
-  "done", or when the agent takes the window back.
+- A link is for one window and lives until the agent takes the window back (at most 12 hours).
+  Handing off the same window again gives the same link. It can be opened again and again, and
+  on several devices at once (up to 8); each sees the same screen and can operate it.
+- There is no "done" button. The task is told facts instead: the page was opened, the owner
+  operated it and then left it alone for 20 seconds, the page was closed, another device
+  opened it. While the owner operates, input from the agent is refused until those 20 seconds
+  have passed, so the two never fight over the screen.
+- Sound is off on the page until the owner turns it on.
 - What the owner types goes to the window as key events and is not logged or returned to the
   agent. A password field does not refuse the owner.
-- `handoff.done` in config.json is a shell command run when the owner presses "done", with the
-  holder (the task that handed off) in `MIU_DESK_HOLDER`: the way to tell whatever is waiting
-  for the owner, instead of the owner having to say so.
+- `handoff.event` in config.json is a shell command run on each of those facts, with the holder
+  (the task that handed off) in `MIU_DESK_HOLDER`, the fact in `MIU_DESK_EVENT` (`opened`,
+  `operating`, `idle`, `closed`, `viewers`) and a sentence for the task in `MIU_DESK_TEXT`: the
+  way to tell whatever is waiting for the owner, instead of the owner having to say so.
 - Whoever has the whole link can operate that window until it ends. There is no second check yet.
 - On the page a mouse works as it does on the Mac (press, move, release, wheel), and typing goes
   through the browser's own text input, so input methods and paste work. On a touch screen a tap

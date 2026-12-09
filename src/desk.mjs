@@ -310,7 +310,7 @@ class Window {
 
   /**
    * Give this window to the owner for a step only they can do (a login, a code, a payment). It is
-   * brought to the front of the Mac's screen. Returns { url, minutes }: a link that shows the
+   * brought to the front of the Mac's screen. Returns { url, again }: a link that shows the
    * window in the owner's browser, wherever they are, and passes their input to it; url is null
    * when no relay is configured.
    */
@@ -318,10 +318,10 @@ class Window {
     await this.#rebind();
     await desk({ cmd: "activate", window: this.windowId });
     const link = await startHandoff({ window: this.windowId, app: this.app, reason });
-    return { handedOff: `${this.app}, window ${this.windowId}`, url: link?.url ?? null, minutes: link?.minutes ?? null };
+    return { handedOff: `${this.app}, window ${this.windowId}`, url: link?.url ?? null, again: link?.again === true };
   }
-  /** End the hand-off. Returns { ownerPressedDone }. */
-  async takeBack() { const h = await stopHandoff(); this.#nodes = null; return { ownerPressedDone: h?.done === true, hadLink: !!h }; }
+  /** End the hand-off. Returns { ownerOperated }: whether the owner touched or typed on the link at all. */
+  async takeBack() { const h = await stopHandoff(); this.#nodes = null; return { ownerOperated: h?.operated === true, hadLink: !!h }; }
 }
 
 // ---- what a script sees ---------------------------------------------------------------
@@ -337,7 +337,7 @@ export async function app(name, { window, launch = true } = {}) {
 /**
  * Give a window of any app to the owner, the apps closed to agents included (a terminal for a
  * command only they should run, System Settings for a grant): the agent does not get to see or
- * operate it, the owner does. Returns { handedOff, url, minutes } like win.handOff().
+ * operate it, the owner does. Returns { handedOff, url, again } like win.handOff().
  */
 export async function handOff(name, reason = "", { window, launch = true } = {}) {
   await lease();
@@ -348,7 +348,7 @@ export async function handOff(name, reason = "", { window, launch = true } = {})
   if (!win) throw new DeskError(`${info.name} has no window matching ${JSON.stringify(window)}. It has: ${info.windows.map((w) => `${w.id} "${w.title}"`).join(", ")}`, "DESK_NOT_FOUND");
   await desk({ cmd: "activate", window: win.id, owner: true });
   const link = await startHandoff({ window: win.id, app: info.name, reason });
-  return { handedOff: `${info.name}, window ${win.id}`, url: link?.url ?? null, minutes: link?.minutes ?? null };
+  return { handedOff: `${info.name}, window ${win.id}`, url: link?.url ?? null, again: link?.again === true };
 }
 /** handOff() for the window this holder last worked in (the front window of that app, if that one is gone). */
 export async function handOffLast(reason = "") {
@@ -357,14 +357,14 @@ export async function handOffLast(reason = "") {
   try { return await handOff(last.bundle || last.app, reason, { window: last.window, launch: false }); }
   catch (e) { if (e.code !== "DESK_NOT_FOUND") throw e; return handOff(last.bundle || last.app, reason, { launch: false }); }
 }
-/** Give the whole main display to the owner: every app on it, the apps closed to agents included. Returns { handedOff, url, minutes }. */
+/** Give the whole main display to the owner: every app on it, the apps closed to agents included. Returns { handedOff, url, again }. */
 export async function handOffScreen(reason = "") {
   await lease();
   const link = await startHandoff({ window: 0, app: "整个屏幕", reason });
-  return { handedOff: "the whole screen of this Mac (main display, every app on it)", url: link?.url ?? null, minutes: link?.minutes ?? null };
+  return { handedOff: "the whole screen of this Mac (main display, every app on it)", url: link?.url ?? null, again: link?.again === true };
 }
-/** End the hand-off in progress. Returns { ownerPressedDone }. */
-export async function takeBack() { const h = await stopHandoff(); return { ownerPressedDone: h?.done === true, hadLink: !!h }; }
+/** End the hand-off in progress. Returns { ownerOperated }: whether the owner touched or typed on the link at all. */
+export async function takeBack() { const h = await stopHandoff(); return { ownerOperated: h?.operated === true, hadLink: !!h }; }
 /**
  * Record a window, or the whole main display ("screen"), to an .mp4 until stopRecording(). `target`: an app name
  * or bundle id (its front window), a Window from app(), or "screen". Does not need the screen lease: it only watches.
@@ -429,10 +429,10 @@ const HELP = {
   "win.menu": 'await win.menu("File > Export…") presses a menu-bar item. await win.menu() and win.menu("File") return what is listed there.',
   "win.action": 'await win.action(selector, "ShowMenu"): an action the element lists in [brackets] in the snapshot.',
   "win.windows": "await win.windows() -> the app's windows on screen: [{ id, title, … }].",
-  "win.handOff": "await win.handOff(reason) -> { handedOff, url, minutes }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (one browser, `minutes` long), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
-  "win.takeBack": "await win.takeBack() -> { ownerPressedDone }: ends the link.",
-  "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, minutes }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
-  "handOffScreen": "await handOffScreen(reason) -> { handedOff, url, minutes }. Gives the whole main display to the owner: every app on it, and what they open there. await takeBack() ends it.",
+  "win.handOff": "await win.handOff(reason) -> { handedOff, url, again }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (any number of opens, on any device, until takeBack() or the task ends; again: true when this window was already handed off and the same link comes back), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
+  "win.takeBack": "await win.takeBack() -> { ownerOperated }: ends the link.",
+  "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, again }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
+  "handOffScreen": "await handOffScreen(reason) -> { handedOff, url, again }. Gives the whole main display to the owner: every app on it, and what they open there. await takeBack() ends it.",
   "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window?, audio?: true }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). Sound is what the Mac plays (for a window: that app\'s sound); audio: false leaves it out. A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
   "stopRecording": "await stopRecording(id?) -> [{ id, path, seconds, bytes }]: stops that recording, or all, and waits until the file is closed. await recordings() lists the running ones.",
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
