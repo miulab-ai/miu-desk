@@ -173,6 +173,7 @@ async function host(path) {
     clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       operating = false;
+      if (!guests.size) return;
       broadcastStatus();
       tell("idle", `主人在交接页面上操作过,已经停手 ${QUIET_MS / 1000} 秒(页面还开着)。看一下屏幕,判断他要做的做完没有。`);
     }, QUIET_MS);
@@ -185,6 +186,8 @@ async function host(path) {
     }
     if (now > before && now >= 2) tell("viewers", `交接页面现在有 ${now} 处同时开着(拿到链接的人都能看、能操作)。`);
     if (now === 0 && before > 0) {
+      clearTimeout(idleTimer);
+      operating = false;
       clearTimeout(closedTimer);
       closedTimer = setTimeout(() => {
         if (guests.size) return;
