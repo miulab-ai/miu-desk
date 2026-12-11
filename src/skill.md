@@ -108,10 +108,9 @@ const { ownerOperated } = await win.takeBack();
 owner's browser, on any device and from anywhere, the link shows that window live and passes their
 mouse, touch and typing to it. It can be opened again and again, on several devices at once, until
 `takeBack()` (or the end of the task it was made for); handing off the same window again gives the
-same link (`again: true`) and returns control to the owner. The page has a continuous control toggle
-("交给助理" ↔ "接管") that switches control back and forth without closing the link: what the owner
-does (opened it, operating, handed control back, took control, closed it) is told to the task
-(config `handoff.event`). While the owner holds control, acting on the screen fails with
+same link (`again: true`) and returns control to the owner. The page has a continuous control toggle ("交给助理" ↔ "接管") that switches control back and forth
+without closing the link: what the owner does (opened it, operating, handed control back, took
+control, idle for 2 minutes after operating, closed it) is told to the task (config `handoff.event`). While the owner holds control, acting on the screen fails with
 `DESK_OWNER_BUSY` (reading still works). `url` is `null` when no relay is configured. What the owner types is not returned or
 logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
 refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its

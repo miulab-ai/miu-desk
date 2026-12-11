@@ -38,6 +38,8 @@ import { HOME, RUN, DESK_SOCK, HOLDER, readJson, rpc } from "./base.mjs";
 
 /** The longest a link stays open, whatever the task does. */
 const MAX_HOURS = 12;
+/** After the owner has operated and then stopped for this long, control returns to the agent automatically. */
+const IDLE_MS = Number(process.env.MIU_DESK_IDLE_MS) || 120_000;
 /** After an explicit page close (pagehide), wait briefly so a reload can reconnect before firing closed. */
 const BYE_MS = Number(process.env.MIU_DESK_BYE_MS) || 5_000;
 /** After an unannounced disconnect (backgrounded mobile browser / 2FA switch / network drop), wait longer before falling back to closed. */
@@ -62,7 +64,7 @@ export function ownerHasControl() {
  * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to,
  * `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links.
  * `handoff.event`: a shell command run for what the owner does on a link, with MIU_DESK_HOLDER (the
- * task that handed off), MIU_DESK_EVENT (opened, operating, return, takeover, closed, viewers) and
+ * task that handed off), MIU_DESK_EVENT (opened, operating, return, takeover, idle, closed, viewers) and
  * MIU_DESK_TEXT (one sentence saying it), so that the task can be told.
  */
 function relay() {
@@ -173,7 +175,7 @@ async function host(path) {
 
   // ---- continuous two-state control ("owner" ↔ "agent") and events told to the task ----
   let control = state.control === "agent" ? "agent" : "owner";
-  let operated = state.operated === true, closedTimer = null, everOpened = false;
+  let operated = state.operated === true, actedInTurn = false, idleTimer = null, closedTimer = null, everOpened = false;
   const save = (patch) => { try { writeState(path, { ...readJson(path, state), ...patch }); } catch {} };
   const tell = (event, text) => {
     log(`event: ${event}`);
@@ -181,9 +183,25 @@ async function host(path) {
     try { spawn("/bin/sh", ["-c", state.onEvent], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder, MIU_DESK_EVENT: event, MIU_DESK_TEXT: text } }).unref(); }
     catch (err) { log(`event command: ${err.message}`); }
   };
+  const clearIdle = () => { clearTimeout(idleTimer); idleTimer = null; };
+  const armIdle = () => {
+    clearIdle();
+    if (control !== "owner" || !actedInTurn || !guests.size) return;
+    idleTimer = setTimeout(() => {
+      idleTimer = null;
+      if (control !== "owner" || !guests.size) return;
+      control = "agent";
+      actedInTurn = false;
+      save({ control: "agent" });
+      broadcastStatus();
+      tell("idle", `主人在交接页面上操作过,已经 ${Math.round(IDLE_MS / 1000)} 秒没有再操作,控制权已自动交回。看一下屏幕,判断他要做的做完没有。`);
+    }, IDLE_MS);
+  };
   const setControl = (who, { notify = true } = {}) => {
     if ((who !== "owner" && who !== "agent") || control === who) return;
     control = who;
+    actedInTurn = false;
+    clearIdle();
     save({ control });
     broadcastStatus();
     if (!notify) return;
@@ -191,20 +209,23 @@ async function host(path) {
     else tell("takeover", "主人在交接页面上点了「接管」,正在自己操作屏幕。先停手等主人把控制权交回来再继续。");
   };
   const ownerActs = () => {
+    actedInTurn = true;
     if (!operated) {
       operated = true;
       save({ operated: true });
       tell("operating", "主人开始在交接页面上操作了。");
     }
+    armIdle();
   };
   const viewersChanged = (before, now, explicitBye = false) => {
-    if (now > 0) { clearTimeout(closedTimer); closedTimer = null; }
+    if (now > 0) { clearTimeout(closedTimer); closedTimer = null; if (actedInTurn && control === "owner" && !idleTimer) armIdle(); }
     if (before === 0 && now > 0) {
       if (!everOpened) tell("opened", "主人打开了交接页面。");
       everOpened = true;
     }
     if (now > before && now >= 2) tell("viewers", `交接页面现在有 ${now} 处同时开着(拿到链接的人都能看、能操作)。`);
     if (now === 0 && before > 0) {
+      clearIdle();
       clearTimeout(closedTimer);
       // Only fall back to `closed` if the owner still held control when leaving; if they already
       // handed control back to the agent, closing the page after watching should not interrupt it.
@@ -212,6 +233,7 @@ async function host(path) {
       closedTimer = setTimeout(() => {
         if (guests.size || control !== "owner") return;
         control = "agent";
+        actedInTurn = false;
         save({ control: "agent" });
         tell("closed", operated ? "主人关掉了交接页面(他操作过)。看一下屏幕,判断他要做的做完没有。" : "主人打开过交接页面,没有操作就关掉了。");
       }, explicitBye ? BYE_MS : GONE_MS);
@@ -221,6 +243,8 @@ async function host(path) {
   const finish = async (message) => {
     if (over) return;
     over = true;
+    clearIdle();
+    clearTimeout(closedTimer);
     try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
     log(`over: ${message}`);
     process.exit(0);
@@ -231,6 +255,8 @@ async function host(path) {
     state.app = next.app ?? state.app;
     state.reason = next.reason ?? state.reason;
     control = "owner";
+    actedInTurn = false;
+    clearIdle();
     sendMeta(0);
     broadcastStatus();
   });

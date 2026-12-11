@@ -268,6 +268,43 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
     await cli(["takeback"], "", env2);
   }
 
+  // Post-operation idle auto-return (2 min in prod; 350 ms here): never fires before operating, fires after operating + inactivity, flips control to agent and keeps the page open.
+  {
+    const ev3 = join(HOME, "events3");
+    const env3 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev3}"`, MIU_DESK_IDLE_MS: "350" };
+    const evText3 = () => { try { return fs.readFileSync(ev3, "utf8"); } catch { return ""; } };
+    r = await cli(["handoff", "--screen", "idle", "test"], "", env3);
+    const [, id3, k3] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
+    const key3 = Buffer.from(k3 || "", "base64url");
+    const seal3 = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key3, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
+    const b3 = { status: null, closed: null, ws: null };
+    await new Promise((res) => {
+      let settled = false;
+      const go = () => {
+        const w = new WebSocket(`ws://127.0.0.1:${port}/h/${id3}/guest`);
+        w.binaryType = "arraybuffer";
+        w.onmessage = (m) => {
+          const raw = Buffer.from(m.data);
+          const d = crypto.createDecipheriv("aes-256-gcm", key3, raw.subarray(0, 12));
+          d.setAuthTag(raw.subarray(raw.length - 16));
+          const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
+          const head = JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString());
+          if (head.status) b3.status = head.status;
+          if (!settled) { settled = true; b3.ws = w; res(); }
+        };
+        w.onerror = () => {};
+        w.onclose = (e) => { if (!settled && e.code === 4404) setTimeout(go, 150); else b3.closed = e.code; };
+      };
+      go();
+    });
+    await new Promise((f) => setTimeout(f, 500));
+    ok("waiting without operating never triggers idle auto-return", !evText3().includes("idle") && b3.status?.control === "owner", `${evText3()} | ${JSON.stringify(b3.status)}`);
+    b3.ws.send(seal3({ t: "click", x: 20, y: 20 }));
+    ok("operating then staying idle automatically returns control to the agent and keeps the page open", await wait(() => evText3().includes("idle") && b3.status?.control === "agent", 2000) && b3.closed === null, `${evText3()} | ${JSON.stringify(b3.status)}`);
+    b3.ws.close();
+    await cli(["takeback"], "", env3);
+  }
+
   // Whole-screen hand-off: brings a named app (or the last window) to the front when open, still succeeds when not.
   mac.requests.length = 0;
   r = await cli(["handoff", "--screen", "--front", "Notes", "whole", "mac"], "", relayEnv);
