@@ -113,13 +113,16 @@ Some steps are the owner's: a password, a verification code, a payment. `win.han
 returns a link the agent can send them. Opened on a phone or any browser, the link shows that one
 window and passes their taps and typing on to it; a "done" button gives it back.
 
-The whole screen can be handed off as well: `miu-desk handoff --screen` (`handOffScreen()` in a
-script) shows the owner the Mac's main display with every app on it, and their input goes wherever
-they put it, as if they sat at the Mac. Use it when the step spans apps or needs the Dock, the menu
-bar or a system dialog; for one app, hand off its window so they see only that.
+The whole screen can be handed off as well: `miu-desk handoff --screen [--front <app>|--front-last]`
+(`handOffScreen(reason, { front })` in a script) brings an app (or the last window) to the front
+when open and shows the owner the Mac's main display with every app, pop-up window, Dock, menu bar
+and system dialog on it, and their input goes wherever they put it, as if they sat at the Mac.
+Single-window `miu-desk handoff <app>` shows only that app's window rectangle (no system dialogs
+or other apps).
 
-A web page is handed off the same way: the agent's browser is an app on this Mac, so its window
-is the thing handed over (`miu-desk handoff "ego lite"`). There is no separate path for tabs.
+A web page is handed off the same way: the agent's browser is an app on this Mac, so
+`miu-desk handoff --screen --front "ego lite"` brings the browser to the front and hands over the
+whole display (including OAuth pop-ups and system permission dialogs). There is no separate path for tabs.
 
 A phone plugged into this Mac by USB can be handed off too. [Miu Bridge](https://github.com/miulab-ai/miu-bridge)
 serves its background screen as video on a socket that adb reaches

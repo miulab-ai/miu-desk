@@ -116,9 +116,11 @@ refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo 
 window to the owner without the script seeing or operating it; `await takeBack()` ends it.
 `miu-desk handoff "ego lite" "log in"` and `miu-desk takeback` do the same from the shell.
 
-`await handOffScreen(reason)` (`miu-desk handoff --screen [reason]`) gives the owner the whole main
-display instead of one window: every app on it, the Dock, the menu bar, system dialogs. Their input
-goes wherever they put it. Hand off one window when the step is in one app.
+`await handOffScreen(reason, { front? })` (`miu-desk handoff --screen [--front <app>|--front-last] [reason]`)
+gives the owner the whole main display: every app on it, pop-up windows, the Dock, the menu bar, and
+system dialogs. `front` (an app name, or `true` / `--front-last` for the last window) brings that
+window to the front first when it is open. Their input goes wherever they put it. Single-window
+`handOff()` shows only that app's window rectangle, so system dialogs and other apps do not appear in it.
 
 ## Recording
 

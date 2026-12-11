@@ -357,11 +357,25 @@ export async function handOffLast(reason = "") {
   try { return await handOff(last.bundle || last.app, reason, { window: last.window, launch: false }); }
   catch (e) { if (e.code !== "DESK_NOT_FOUND") throw e; return handOff(last.bundle || last.app, reason, { launch: false }); }
 }
-/** Give the whole main display to the owner: every app on it, the apps closed to agents included. Returns { handedOff, url, again }. */
-export async function handOffScreen(reason = "") {
+/** Give the whole main display to the owner: every app on it, the apps closed to agents included. With `front` (an app name/bundle id, or `true` for the window this holder last worked in), brings that window to the front first when it is open. Returns { handedOff, url, again }. */
+export async function handOffScreen(reason = "", { front } = {}) {
   await lease();
-  const link = await startHandoff({ window: 0, app: "整个屏幕", reason });
-  return { handedOff: "the whole screen of this Mac (main display, every app on it)", url: link?.url ?? null, again: link?.again === true };
+  let frontApp = "";
+  if (front) {
+    try {
+      const want = front === true ? memory.last : { app: front };
+      if (want?.bundle || want?.app) {
+        const info = await desk({ cmd: "open", app: want.bundle || want.app, launch: false, owner: true }, 30_000);
+        const win = want.window ? info.windows.find((w) => w.id === want.window) || info.windows[0] : info.windows[0];
+        if (win) {
+          await desk({ cmd: "activate", window: win.id, owner: true });
+          frontApp = info.name;
+        }
+      }
+    } catch {}
+  }
+  const link = await startHandoff({ window: 0, app: frontApp, reason });
+  return { handedOff: frontApp ? `the whole screen of this Mac (with ${frontApp} in front)` : "the whole screen of this Mac (main display, every app on it)", url: link?.url ?? null, again: link?.again === true };
 }
 /** End the hand-off in progress. Returns { ownerOperated }: whether the owner touched or typed on the link at all. */
 export async function takeBack() { const h = await stopHandoff(); return { ownerOperated: h?.operated === true, hadLink: !!h }; }
@@ -432,7 +446,7 @@ const HELP = {
   "win.handOff": "await win.handOff(reason) -> { handedOff, url, again }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (any number of opens, on any device, until takeBack() or the task ends; again: true when this window was already handed off and the same link comes back), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
   "win.takeBack": "await win.takeBack() -> { ownerOperated }: ends the link.",
   "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, again }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
-  "handOffScreen": "await handOffScreen(reason) -> { handedOff, url, again }. Gives the whole main display to the owner: every app on it, and what they open there. await takeBack() ends it.",
+  "handOffScreen": 'await handOffScreen(reason, { front? }) -> { handedOff, url, again }. Gives the whole main display to the owner: every app on it, pop-ups, and system dialogs. `front` (an app name/bundle id, or `true` for the last window) brings that window to the front first if open. await takeBack() ends it.',
   "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window?, audio?: true }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). Sound is what the Mac plays (for a window: that app\'s sound); audio: false leaves it out. A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
   "stopRecording": "await stopRecording(id?) -> [{ id, path, seconds, bytes }]: stops that recording, or all, and waits until the file is closed. await recordings() lists the running ones.",
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',

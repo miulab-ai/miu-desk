@@ -44,10 +44,13 @@ const nodes = () => [
 const desk = await serve(join(HOME, "run", "desk.sock"), (req) => {
   mac.requests.push(req);
   if (req.cmd === "status") return { ok: true, pid: 1, display: "1920×1080 points", accessibility: true, screenRecording: true };
-  if (req.cmd === "open") return /terminal/i.test(req.app) && !req.owner ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
+  if (req.cmd === "open") return /missing/i.test(req.app) ? { ok: false, error: `${req.app} is not running` }
+    : /terminal/i.test(req.app) && !req.owner ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
     : { ok: true, name: "Notes", bundle: "com.apple.Notes", pid: 9, launched: false, windows: [{ id: 7, title: "Notes", w: 800, h: 600 }] };
   if (req.cmd === "state" && req.shot) fs.writeFileSync(req.shot, "jpeg-bytes");
-  if (req.cmd === "state") return { ok: true, window: 7, app: "Notes", title: "Notes", frameW: 800, frameH: 600, tree: "", nodes: mac.blank ? [] : nodes(), ...(req.shot ? { shot: req.shot } : {}) };
+  if (req.cmd === "state") return req.window === 0
+    ? { ok: true, window: 0, app: "screen", title: "whole display", frameW: 1600, frameH: 900, tree: "", nodes: [], ...(req.shot ? { shot: req.shot } : {}) }
+    : { ok: true, window: 7, app: "Notes", title: "Notes", frameW: 800, frameH: 600, tree: "", nodes: mac.blank ? [] : nodes(), ...(req.shot ? { shot: req.shot } : {}) };
   if (req.cmd === "click") {
     if (req.index === 2) mac.notes++;
     return { ok: true, how: req.index !== undefined ? "accessibility press" : "pointer click, window brought to the front" };
@@ -205,6 +208,45 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   r = await cli(["nodejs"], `const win = await app("Notes")\nconsole.log(await win.takeBack())`, relayEnv);
   ok("takeBack says the owner operated it and leaves no hand-off files behind", r.code === 0 && r.out.includes('"ownerOperated": true') && !fs.readdirSync(join(HOME, "run")).some((f) => f.startsWith("handoff-")), r.out + fs.readdirSync(join(HOME, "run")).join());
   ok("taking it back closes every open page", await wait(() => browser.closed === 4410 && second.closed === 4410), `${browser.closed} ${second.closed}`);
+
+  // Whole-screen hand-off: brings a named app (or the last window) to the front when open, still succeeds when not.
+  mac.requests.length = 0;
+  r = await cli(["handoff", "--screen", "--front", "Notes", "whole", "mac"], "", relayEnv);
+  const sLink = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
+  ok("handoff --screen --front activates that app and hands off the whole display", r.code === 0 && !!sLink && r.out.includes("with Notes in front") && mac.requests.some((x) => x.cmd === "activate" && x.window === 7 && x.owner === true), r.out);
+  const sBrowser = (() => {
+    const [, sid, sk] = sLink || [];
+    const skey = Buffer.from(sk || "", "base64url");
+    const b = { head: null };
+    const open = () => {
+      b.ws = new WebSocket(`ws://127.0.0.1:${port}/h/${sid}/guest`);
+      b.ws.binaryType = "arraybuffer";
+      b.ws.onerror = () => {};
+      b.ws.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); };
+      b.ws.onmessage = (m) => {
+        const raw = Buffer.from(m.data);
+        const d = crypto.createDecipheriv("aes-256-gcm", skey, raw.subarray(0, 12));
+        d.setAuthTag(raw.subarray(raw.length - 16));
+        const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
+        const head = JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString());
+        if (head.n && !b.head) b.head = head;
+      };
+    };
+    open();
+    return b;
+  })();
+  await wait(() => sBrowser.head);
+  ok("whole-screen hand-off sends the display (window 0) with empty title and the front app name", sBrowser.head?.w === 1600 && sBrowser.head?.h === 900 && sBrowser.head?.title === "" && sBrowser.head?.app === "Notes" && mac.requests.some((x) => x.cmd === "state" && x.window === 0 && x.owner === true), JSON.stringify(sBrowser.head));
+  sBrowser.ws?.close();
+  mac.requests.length = 0;
+  r = await cli(["handoff", "--screen", "--front", "Missing", "still", "works"], "", relayEnv);
+  ok("handoff --screen --front still returns the same whole-screen link if the app is not open", r.code === 0 && r.out.includes('"again": true') && !mac.requests.some((x) => x.cmd === "activate"), r.out);
+  await cli(["takeback"], "", relayEnv);
+  mac.requests.length = 0;
+  await script(`await app("Notes")`);
+  r = await cli(["handoff", "--screen", "--front-last", "last", "app"], "", relayEnv);
+  ok("handoff --screen --front-last activates the last window and hands off the whole display", r.code === 0 && r.out.includes("with Notes in front") && mac.requests.some((x) => x.cmd === "activate" && x.window === 7 && x.owner === true), r.out);
+  await cli(["takeback"], "", relayEnv);
   relay.kill();
 }
 

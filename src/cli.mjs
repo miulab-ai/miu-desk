@@ -14,7 +14,8 @@ const USAGE = `miu-desk <command>
                              EOF
   handoff <app> [reason]   give an app's front window to the owner; prints the link for their browser
   handoff --last [reason]  the same for the window this holder last worked in
-  handoff --screen [reason] the whole main display: every app on it
+  handoff --screen [--front <app>|--front-last] [reason]
+                           the whole main display: every app, pop-up and system dialog (--front brings an app to the front first)
   handoff --stream <host:port> [name] [reason]   a screen that streams itself (Miu Bridge's cast socket, through adb forward)
   takeback [message]       end that hand-off (open pages show the message); prints whether the owner ever operated it
   record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio]
@@ -33,6 +34,8 @@ const flag = (...names) => { for (const n of names) { const i = argv.indexOf(n);
 const timeout = flag("--timeout");
 const fps = flag("--fps"), minutes = flag("--minutes");
 const noAudio = argv.includes("--no-audio") ? (argv.splice(argv.indexOf("--no-audio"), 1), true) : false;
+const front = flag("--front");
+const frontLast = argv.includes("--front-last") ? (argv.splice(argv.indexOf("--front-last"), 1), true) : false;
 const inline = flag("-e", "--eval");
 const [cmd, ...rest] = argv;
 
@@ -46,7 +49,7 @@ else if (cmd === "nodejs") {
 } else if (cmd === "handoff") {
   if (!rest[0]) { console.error("usage: miu-desk handoff <app> [reason] | handoff --last [reason] | handoff --screen [reason]"); process.exit(2); }
   if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
-  else if (rest[0] === "--screen") await run(async () => handOffScreen(rest.slice(1).join(" ")));
+  else if (rest[0] === "--screen") await run(async () => handOffScreen(rest.slice(1).join(" "), { front: front || frontLast || undefined }));
   else if (rest[0] === "--stream") await run(async () => {
     if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error("usage: miu-desk handoff --stream <host:port> [name] [reason]");
     const { startHandoff } = await import("./handoff.mjs");
