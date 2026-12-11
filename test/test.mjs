@@ -119,7 +119,8 @@ ok("dragAndDrop goes from an element's centre to a point", q((x) => x.cmd === "d
 
 mac.blank = true;
 r = await script(`const win = await app("Notes")\nconsole.log(await win.snapshot())\nconsole.log(await win.screenshot({ path: "${join(HOME, "pic.jpg")}" }))`);
-ok("a window without elements says so and comes with a picture", r.code === 0 && r.out.includes("exposes no elements") && /\[screenshot: .*window-.*\.jpg \(800×600; win\.mouse takes its pixels\)\]/.test(r.out), r.out);
+const blankShot = r.out.match(/\[screenshot:\s*([^\s)]+)/)?.[1];
+ok("a window without elements says so and comes with a picture", r.code === 0 && r.out.includes("exposes no elements") && !!blankShot && fs.existsSync(blankShot) && r.out.includes("800×600"), r.out);
 ok("screenshot saves where asked and returns the path", r.out.includes(join(HOME, "pic.jpg")) && fs.existsSync(join(HOME, "pic.jpg")), r.out);
 mac.blank = false;
 
@@ -151,7 +152,8 @@ r = await cli(["nodejs", "-e", `console.log((await status()).slice(0, 16))`]);
 ok("a script can be given with -e", r.code === 0 && r.out.includes("Miu Desk running"), r.out);
 
 r = await script(`console.log(await finish())`);
-ok("finish releases the screen and forgets the snapshots", r.code === 0 && broker.released.includes("screen") && !fs.existsSync(join(HOME, "run", "desk-t-test.json")), r.out);
+const afterFinish = await script(`const win = await app("Notes")\nconsole.log(await win.snapshot({ changes: true }))`);
+ok("finish releases the screen and forgets the snapshots", r.code === 0 && broker.released.includes("screen") && afterFinish.code === 0 && afterFinish.out.includes('@2 button "New Note"') && !afterFinish.out.includes("change since the snapshot before"), r.out + " | " + afterFinish.out);
 
 // ---- a hand-off link ------------------------------------------------------------------
 // The real relay, pretend owner's browsers (this process), the pretend Mac helper.
@@ -159,7 +161,8 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   const crypto = await import("node:crypto");
   const port = 20000 + Math.floor(Math.random() * 20000);
   const relay = spawn(process.execPath, [join(REPO, "relay", "handoff-relay.mjs")], { env: { ...process.env, PORT: String(port) }, stdio: "ignore" });
-  await new Promise((f) => setTimeout(f, 600));
+  const wait = async (cond, ms = 6000) => { for (let i = 0; i < ms / 50 && !(await cond()); i++) await new Promise((f) => setTimeout(f, 50)); return Boolean(await cond()); };
+  await wait(() => fetch(`http://127.0.0.1:${port}/`).then(() => true, () => false), 5000);
   const told = join(HOME, "events");
   const relayEnv = { MIU_DESK_RELAY: `http://127.0.0.1:${port}`, MIU_DESK_RELAY_LINK: "https://relay.test", MIU_DESK_HANDOFF_EVENT: `printf '%s %s\\n' "$MIU_DESK_HOLDER" "$MIU_DESK_EVENT" >> "${told}"`, MIU_DESK_BYE_MS: "150", MIU_DESK_GONE_MS: "1500" };
   r = await cli(["handoff", "Notes", "sign", "in"], "", relayEnv);
@@ -167,20 +170,19 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   ok("with a relay configured, a hand-off returns a link for the owner", r.code === 0 && !!link && r.out.includes('"again": false') && mac.requests.some((x) => x.cmd === "activate" && x.window === 7), r.out);
   const [, id, k] = link || [];
   const key = Buffer.from(k || "", "base64url");
-  const sealed = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
-  const base = `ws://127.0.0.1:${port}/h/${id}`;
+  const seal = (secret, obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", secret, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
   // A browser: tries until the host has opened the session, keeps the first picture it gets and every raw message.
-  const browserAt = () => {
-    const b = { head: null, status: null, raw: [], closed: null };
+  const browserAt = (sid, secret) => {
+    const b = { head: null, status: null, raw: [], closed: null, send: (obj) => b.ws.send(seal(secret, obj)) };
     const open = () => {
-      b.ws = new WebSocket(`${base}/guest`);
+      b.ws = new WebSocket(`ws://127.0.0.1:${port}/h/${sid}/guest`);
       b.ws.binaryType = "arraybuffer";
       b.ws.onerror = () => {};
-      b.ws.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); else b.closed = e.code; };
+      b.ws.onclose = (e) => { if (e.code === 4404) setTimeout(open, 150); else b.closed = e.code; };
       b.ws.onmessage = (m) => {
         const raw = Buffer.from(m.data);
         b.raw.push(raw);
-        const d = crypto.createDecipheriv("aes-256-gcm", key, raw.subarray(0, 12));
+        const d = crypto.createDecipheriv("aes-256-gcm", secret, raw.subarray(0, 12));
         d.setAuthTag(raw.subarray(raw.length - 16));
         const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
         const head = JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString());
@@ -191,16 +193,15 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
     open();
     return b;
   };
-  const wait = async (cond, ms = 6000) => { for (let i = 0; i < ms / 100 && !cond(); i++) await new Promise((f) => setTimeout(f, 100)); return cond(); };
-  const browser = browserAt();
+  const browser = browserAt(id, key);
   await wait(() => browser.head);
   ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", browser.head?.app === "Notes" && browser.head?.w === 800 && browser.head?.picture === "jpeg-bytes" && !browser.raw.some((x) => x.includes("jpeg-bytes") || x.includes("Notes")), JSON.stringify(browser.head));
   const events = () => { try { return fs.readFileSync(told, "utf8"); } catch { return ""; } };
   ok("opening the link is told to the task", await wait(() => events().includes("t-test opened")), events());
-  const second = browserAt();
+  const second = browserAt(id, key);
   ok("a second browser (another device) sees it too, and the task is told", await wait(() => second.head) && second.head.picture === "jpeg-bytes" && await wait(() => events().includes("viewers")), events());
   const before = Date.now();
-  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }]) second.ws.send(sealed(e));
+  for (const e of [{ t: "click", x: 40, y: 50 }, { t: "type", text: "s3cret" }]) second.send(e);
   await wait(() => mac.requests.some((q) => q.cmd === "type" && q.owner === true), 2000);
   ok("the owner's click and typing reach the window as the owner's, promptly", mac.requests.some((q) => q.cmd === "click" && q.x === 40 && q.y === 50 && q.owner === true && q.window === 7) && mac.requests.some((q) => q.cmd === "type" && q.text === "s3cret" && q.owner === true) && Date.now() - before < 1500, `${Date.now() - before}ms`);
   ok("operating is told to the task, and nothing typed is in what the task is told", await wait(() => events().includes("operating")) && !events().includes("s3cret"), events());
@@ -210,20 +211,20 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   ok("while the owner holds control, agent actions are refused with DESK_OWNER_BUSY", r.code === 1 && r.out.includes("DESK_OWNER_BUSY"), r.out);
   r = await script(`const win = await app("Notes")\nconsole.log(await win.snapshot())`);
   ok("reading the screen still works while the owner holds control", r.code === 0 && r.out.includes("Notes · window 7"), r.out);
-  browser.ws.send(sealed({ t: "control", who: "agent" }));
+  browser.send({ t: "control", who: "agent" });
   ok("handing control back to the agent emits return, syncs both browsers to agent, and keeps the link open", await wait(() => events().includes("t-test return") && browser.status?.control === "agent" && second.status?.control === "agent") && browser.closed === null && second.closed === null, `${events()} | ${JSON.stringify(browser.status)}`);
   mac.requests.length = 0;
-  second.ws.send(sealed({ t: "click", x: 10, y: 10 }));
+  second.send({ t: "click", x: 10, y: 10 });
   await new Promise((f) => setTimeout(f, 150));
   ok("remote clicks from a browser are ignored while the agent holds control", !mac.requests.some((q) => q.cmd === "click" && q.owner === true), JSON.stringify(mac.requests));
   r = await script(`const win = await app("Notes")\nawait win.click("@2")`);
   ok("once control is returned to the agent, agent actions work again", r.code === 0, r.out);
-  second.ws.send(sealed({ t: "control", who: "owner" }));
+  second.send({ t: "control", who: "owner" });
   ok("taking control back emits takeover and syncs both browsers to owner", await wait(() => events().includes("t-test takeover") && browser.status?.control === "owner" && second.status?.control === "owner"), `${events()} | ${JSON.stringify(second.status)}`);
   r = await script(`const win = await app("Notes")\nawait win.click("@2")`);
   ok("taking control back blocks agent actions again", r.code === 1 && r.out.includes("DESK_OWNER_BUSY"), r.out);
   // Hand back again, then re-hand-off from the agent side: control flips back to owner via SIGUSR1 without closing the page.
-  browser.ws.send(sealed({ t: "control", who: "agent" }));
+  browser.send({ t: "control", who: "agent" });
   await wait(() => browser.status?.control === "agent");
   r = await cli(["handoff", "Notes", "again"], "", relayEnv);
   ok("handing off the same window again gives the same link and returns control to the owner", r.code === 0 && r.out.includes(`/h/${id}#k=${k}`) && r.out.includes('"again": true') && await wait(() => browser.status?.control === "owner"), `${r.out} | ${JSON.stringify(browser.status)}`);
@@ -239,41 +240,29 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
     r = await cli(["handoff", "--screen", "close", "test"], "", env2);
     const [, id2, k2] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
     const key2 = Buffer.from(k2 || "", "base64url");
-    const seal2 = (obj) => { const iv = crypto.randomBytes(12), c = crypto.createCipheriv("aes-256-gcm", key2, iv); return Buffer.concat([iv, c.update(JSON.stringify(obj)), c.final(), c.getAuthTag()]); };
-    const openGuest = () => new Promise((res) => {
-      let settled = false;
-      const go = () => {
-        const w = new WebSocket(`ws://127.0.0.1:${port}/h/${id2}/guest`);
-        w.binaryType = "arraybuffer";
-        w.onmessage = () => { if (!settled) { settled = true; res(w); } };
-        w.onerror = () => {};
-        w.onclose = (e) => { if (!settled && e.code === 4404) setTimeout(go, 150); };
-      };
-      go();
-    });
     // 1. Unannounced disconnect (e.g. switching to Authenticator) does NOT fire closed at BYE_MS.
-    let g = await openGuest();
-    await wait(() => evText().includes("opened"));
-    g.close();
+    let g = browserAt(id2, key2);
+    await wait(() => g.status && evText().includes("opened"));
+    g.ws.close();
     await new Promise((f) => setTimeout(f, 350));
     ok("unannounced disconnect (backgrounding for 2FA) does not fire closed right away", !evText().includes("closed"), evText());
     // Reconnect before GONE_MS cancels the timer, then explicitly send bye and close -> fires closed quickly!
-    g = await openGuest();
-    await new Promise((f) => setTimeout(f, 150));
-    g.send(seal2({ t: "bye" }));
-    await new Promise((f) => setTimeout(f, 50));
-    g.close();
+    g = browserAt(id2, key2);
+    await wait(() => g.status);
+    g.send({ t: "bye" });
+    await wait(() => g.ws.bufferedAmount === 0, 1000);
+    g.ws.close();
     ok("explicit pagehide (bye) fires closed promptly as fallback", await wait(() => evText().includes("closed"), 1500), evText());
     // Re-hand-off, click return, then close with bye -> must NOT emit another closed.
     await cli(["handoff", "--screen", "close", "test", "2"], "", env2);
     const beforeClosed = evText().split("closed").length - 1;
-    g = await openGuest();
-    await new Promise((f) => setTimeout(f, 150));
-    g.send(seal2({ t: "control", who: "agent" }));
-    await wait(() => evText().includes("return"));
-    g.send(seal2({ t: "bye" }));
-    await new Promise((f) => setTimeout(f, 50));
-    g.close();
+    g = browserAt(id2, key2);
+    await wait(() => g.status);
+    g.send({ t: "control", who: "agent" });
+    await wait(() => evText().includes("return") && g.status?.control === "agent");
+    g.send({ t: "bye" });
+    await wait(() => g.ws.bufferedAmount === 0, 1000);
+    g.ws.close();
     await new Promise((f) => setTimeout(f, 300));
     ok("closing the page after already handing control back does not emit a spurious closed", (evText().split("closed").length - 1) === beforeClosed && !evText().includes("idle"), evText());
     await cli(["takeback"], "", env2);
@@ -284,27 +273,8 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   r = await cli(["handoff", "--screen", "--front", "Notes", "whole", "mac"], "", relayEnv);
   const sLink = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
   ok("handoff --screen --front activates that app and hands off the whole display", r.code === 0 && !!sLink && r.out.includes("with Notes in front") && mac.requests.some((x) => x.cmd === "activate" && x.window === 7 && x.owner === true), r.out);
-  const sBrowser = (() => {
-    const [, sid, sk] = sLink || [];
-    const skey = Buffer.from(sk || "", "base64url");
-    const b = { head: null };
-    const open = () => {
-      b.ws = new WebSocket(`ws://127.0.0.1:${port}/h/${sid}/guest`);
-      b.ws.binaryType = "arraybuffer";
-      b.ws.onerror = () => {};
-      b.ws.onclose = (e) => { if (e.code === 4404) setTimeout(open, 200); };
-      b.ws.onmessage = (m) => {
-        const raw = Buffer.from(m.data);
-        const d = crypto.createDecipheriv("aes-256-gcm", skey, raw.subarray(0, 12));
-        d.setAuthTag(raw.subarray(raw.length - 16));
-        const plain = Buffer.concat([d.update(raw.subarray(12, raw.length - 16)), d.final()]);
-        const head = JSON.parse(plain.subarray(4, 4 + plain.readUInt32BE(0)).toString());
-        if (head.n && !b.head) b.head = head;
-      };
-    };
-    open();
-    return b;
-  })();
+  const [, sid, sk] = sLink || [];
+  const sBrowser = browserAt(sid, Buffer.from(sk || "", "base64url"));
   await wait(() => sBrowser.head);
   ok("whole-screen hand-off sends the display (window 0) with empty title and the front app name", sBrowser.head?.w === 1600 && sBrowser.head?.h === 900 && sBrowser.head?.title === "" && sBrowser.head?.app === "Notes" && mac.requests.some((x) => x.cmd === "state" && x.window === 0 && x.owner === true), JSON.stringify(sBrowser.head));
   sBrowser.ws?.close();
