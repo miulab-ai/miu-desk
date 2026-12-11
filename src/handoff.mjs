@@ -8,9 +8,9 @@
 //
 // A link is a window onto that screen for as long as the task it was made for lasts, not a
 // one-off: it can be opened again and again, on several devices at once, and closes when the task
-// ends or the agent takes the screen back. Nobody presses "done": what the owner does on it
-// (opened it, operating, has stopped for a while, closed it) is told to the task as it happens
-// (`handoff.event` in config.json), and the agent looks at the screen and decides.
+// ends or the agent takes the screen back. Control switches back and forth continuously on the
+// page ("接管" ↔ "交给助理") without closing the link: what the owner does (opened it, operating,
+// handed control back, took control, closed it) is told to the task (`handoff.event` in config.json).
 //
 // Each browser that opens the link reaches this Mac straight when it can (WebRTC: on the same
 // network, or through most home routers); the relay then only introduces them. Video goes as
@@ -38,21 +38,32 @@ import { HOME, RUN, DESK_SOCK, HOLDER, readJson, rpc } from "./base.mjs";
 
 /** The longest a link stays open, whatever the task does. */
 const MAX_HOURS = 12;
-/** The owner counts as operating until this long after their last touch or key (Miu Bridge holds the agent off as long). */
-const QUIET_MS = 20_000;
-/** A browser gone for this long counts as closed: a reload or a switch of network is not. */
-const GONE_MS = 15_000;
+/** After an explicit page close (pagehide), wait briefly so a reload can reconnect before firing closed. */
+const BYE_MS = Number(process.env.MIU_DESK_BYE_MS) || 5_000;
+/** After an unannounced disconnect (backgrounded mobile browser / 2FA switch / network drop), wait longer before falling back to closed. */
+const GONE_MS = Number(process.env.MIU_DESK_GONE_MS) || 120_000;
 const file = join(RUN, `handoff-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const writeState = (path, obj) => {
+  const tmp = `${path}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(obj), { mode: 0o600 });
+  fs.renameSync(tmp, path);
+};
+
+/** Whether a live hand-off for this holder currently gives control to the owner. */
+export function ownerHasControl() {
+  const s = readJson(file, null);
+  return !!(s && s.pid && alive(s.pid) && s.control === "owner");
+}
 
 /**
  * Where hand-offs meet: `handoff.relay` in config.json is the address this Mac connects to,
  * `handoff.link` the one the owner's browser uses (the same unless set). Unset: no links.
  * `handoff.event`: a shell command run for what the owner does on a link, with MIU_DESK_HOLDER (the
- * task that handed off), MIU_DESK_EVENT (opened, operating, idle, closed, viewers) and MIU_DESK_TEXT
- * (one sentence saying it), so that the task can be told.
+ * task that handed off), MIU_DESK_EVENT (opened, operating, return, takeover, closed, viewers) and
+ * MIU_DESK_TEXT (one sentence saying it), so that the task can be told.
  */
 function relay() {
   const conf = readJson(join(HOME, "config.json"), {})?.handoff || {};
@@ -73,16 +84,18 @@ export async function startHandoff({ window, app, reason = "", stream }) {
   if (!r) return null;
   const was = readJson(file, null);
   if (was && was.pid && alive(was.pid) && was.window === window && !!was.stream === !!stream && was.relay === r.base) {
+    writeState(file, { ...was, app: app ?? was.app, reason: reason || was.reason, control: "owner" });
+    try { process.kill(was.pid, "SIGUSR1"); } catch {}
     return { url: `${r.link}/h/${was.id}#k=${was.key}`, again: true };
   }
   await stopHandoff();
   // A stream's source may have gone to sleep by the time someone opens the link: MIU_DESK_STREAM_WAKE is a shell command that brings it back.
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onEvent: r.onEvent, holder: HOLDER, window, app, stream, reason, wake: stream ? process.env.MIU_DESK_STREAM_WAKE || "" : "", started: Date.now(), operated: false };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onEvent: r.onEvent, holder: HOLDER, window, app, stream, reason, wake: stream ? process.env.MIU_DESK_STREAM_WAKE || "" : "", started: Date.now(), operated: false, control: "owner" };
   fs.mkdirSync(RUN, { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(state), { mode: 0o600 });
+  writeState(file, state);
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
   child.unref();
-  fs.writeFileSync(file, JSON.stringify({ ...state, pid: child.pid }), { mode: 0o600 });
+  writeState(file, { ...state, pid: child.pid });
   return { url: `${r.link}/h/${state.id}#k=${state.key}`, again: false };
 }
 
@@ -93,7 +106,7 @@ export async function startHandoff({ window, app, reason = "", stream }) {
 export async function stopHandoff(why) {
   const state = readJson(file, null);
   if (!state) return null;
-  if (why) fs.writeFileSync(file, JSON.stringify({ ...state, why }), { mode: 0o600 });
+  if (why) writeState(file, { ...state, why });
   if (state.pid) {
     try { process.kill(state.pid, "SIGTERM"); } catch {}
     for (let i = 0; i < 20 && alive(state.pid); i++) await sleep(100);
@@ -158,41 +171,50 @@ async function host(path) {
   };
   const toAll = (sealed, droppable = false) => { for (const n of guests.keys()) toGuest(n, sealed, droppable); };
 
-  // ---- what the owner does, told to the task ----
-  let operated = false, operating = false, lastInput = 0, idleTimer = null, closedTimer = null, everOpened = false;
+  // ---- continuous two-state control ("owner" ↔ "agent") and events told to the task ----
+  let control = state.control === "agent" ? "agent" : "owner";
+  let operated = state.operated === true, closedTimer = null, everOpened = false;
+  const save = (patch) => { try { writeState(path, { ...readJson(path, state), ...patch }); } catch {} };
   const tell = (event, text) => {
     log(`event: ${event}`);
     if (!state.onEvent) return;
     try { spawn("/bin/sh", ["-c", state.onEvent], { detached: true, stdio: "ignore", env: { ...process.env, MIU_DESK_HOLDER: state.holder, MIU_DESK_EVENT: event, MIU_DESK_TEXT: text } }).unref(); }
     catch (err) { log(`event command: ${err.message}`); }
   };
-  const ownerActs = () => {
-    lastInput = Date.now();
-    if (!operated) { operated = true; fs.writeFileSync(path, JSON.stringify({ ...readJson(path, state), operated: true }), { mode: 0o600 }); }
-    if (!operating) { operating = true; tell("operating", "主人开始在交接页面上操作了。"); broadcastStatus(); }
-    clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => {
-      operating = false;
-      if (!guests.size) return;
-      broadcastStatus();
-      tell("idle", `主人在交接页面上操作过,已经停手 ${QUIET_MS / 1000} 秒(页面还开着)。看一下屏幕,判断他要做的做完没有。`);
-    }, QUIET_MS);
+  const setControl = (who, { notify = true } = {}) => {
+    if ((who !== "owner" && who !== "agent") || control === who) return;
+    control = who;
+    save({ control });
+    broadcastStatus();
+    if (!notify) return;
+    if (who === "agent") tell("return", "主人在交接页面上点了「交给助理」,把控制权交回来了。看一下屏幕,继续处理。");
+    else tell("takeover", "主人在交接页面上点了「接管」,正在自己操作屏幕。先停手等主人把控制权交回来再继续。");
   };
-  const viewersChanged = (before, now) => {
-    if (now > 0) clearTimeout(closedTimer);
+  const ownerActs = () => {
+    if (!operated) {
+      operated = true;
+      save({ operated: true });
+      tell("operating", "主人开始在交接页面上操作了。");
+    }
+  };
+  const viewersChanged = (before, now, explicitBye = false) => {
+    if (now > 0) { clearTimeout(closedTimer); closedTimer = null; }
     if (before === 0 && now > 0) {
       if (!everOpened) tell("opened", "主人打开了交接页面。");
       everOpened = true;
     }
     if (now > before && now >= 2) tell("viewers", `交接页面现在有 ${now} 处同时开着(拿到链接的人都能看、能操作)。`);
     if (now === 0 && before > 0) {
-      clearTimeout(idleTimer);
-      operating = false;
       clearTimeout(closedTimer);
+      // Only fall back to `closed` if the owner still held control when leaving; if they already
+      // handed control back to the agent, closing the page after watching should not interrupt it.
+      if (control !== "owner") return;
       closedTimer = setTimeout(() => {
-        if (guests.size) return;
+        if (guests.size || control !== "owner") return;
+        control = "agent";
+        save({ control: "agent" });
         tell("closed", operated ? "主人关掉了交接页面(他操作过)。看一下屏幕,判断他要做的做完没有。" : "主人打开过交接页面,没有操作就关掉了。");
-      }, GONE_MS);
+      }, explicitBye ? BYE_MS : GONE_MS);
     }
   };
 
@@ -203,6 +225,15 @@ async function host(path) {
     log(`over: ${message}`);
     process.exit(0);
   };
+  // Re-handed off by the same task while the link is still open: update reason/app and give control back to the owner.
+  process.on("SIGUSR1", () => {
+    const next = readJson(path, state);
+    state.app = next.app ?? state.app;
+    state.reason = next.reason ?? state.reason;
+    control = "owner";
+    sendMeta(0);
+    broadcastStatus();
+  });
   process.on("SIGTERM", () => finish(readJson(path, state).why || `助理已经收回${state.window === 0 ? "屏幕" : state.stream ? "手机" : "这个窗口"},可以关掉这个页面。`));
   setTimeout(() => finish(`这个链接开了 ${MAX_HOURS} 个小时,已经关掉。需要的话请让助理重新发一个。`), MAX_HOURS * 3600_000);
 
@@ -234,7 +265,7 @@ async function host(path) {
     key: (e) => desk({ cmd: "key", combo: e.combo }),
   };
   let source = "ok";   // the screen's own connection: ok, waking (its source is being woken), lost
-  const status = () => ({ status: { viewers: guests.size, owner: operating, agent: Date.now() - agentAt < 4000, source } });
+  const status = () => ({ status: { viewers: guests.size, control, owner: control === "owner", agent: Date.now() - agentAt < 4000, source } });
   const broadcastStatus = () => toAll(frame(status()));
   const sendMeta = (n) => { if (!meta) return; const m = frame({ meta: { ...meta, app: state.app, reason: state.reason, screen: state.stream ? "phone" : state.window === 0 ? "screen" : "window", ...(state.window === 0 ? { title: "" } : {}) } }); n ? toGuest(n, m) : toAll(m); };
 
@@ -405,7 +436,10 @@ async function host(path) {
     if (e.t === "ping") return toGuest(n, frame({ pong: Number(e.n) || 0, direct: isOpen(g?.dc) }));
     if (e.t === "rtc") return introduce(n, e);
     if (e.t === "keyframe") { keyFrame(); return replay(n); }
+    if (e.t === "bye") { if (g) g.bye = true; return; }
+    if (e.t === "control") { setControl(e.who); return; }
     if (!["click", "drag", "scroll", "mouse", "type", "key"].includes(e.t)) return;
+    if (control !== "owner") return;
     if (!(e.t === "mouse" && e.phase === "move")) ownerActs();
     // A pointer on the move, or a finger scrolling: only where it has got to matters.
     const tail = queue[queue.length - 1];
@@ -427,14 +461,15 @@ async function host(path) {
       if (!Array.isArray(c.guests)) return;
       const before = guests.size;
       const now = new Set(c.guests.map(Number));
-      for (const [n, g] of guests) if (!now.has(n)) { drop(g); guests.delete(n); }
+      let explicitBye = false;
+      for (const [n, g] of guests) if (!now.has(n)) { if (g.bye) explicitBye = true; drop(g); guests.delete(n); }
       for (const n of now) if (!guests.has(n)) {
-        guests.set(n, { pc: null, dc: null, video: null, audio: null, at: Date.now() });
+        guests.set(n, { pc: null, dc: null, video: null, audio: null, bye: false, at: Date.now() });
         sendMeta(n);
         if (state.stream) { keyFrame(); replay(n); }   // a browser decoding through the relay starts at a key frame
         needFull = true; acked = seq;
       }
-      if (guests.size !== before) { viewersChanged(before, guests.size); broadcastStatus(); }
+      if (guests.size !== before) { viewersChanged(before, guests.size, explicitBye); broadcastStatus(); }
       keepCast();
       wake();
     };

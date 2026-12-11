@@ -39,6 +39,7 @@
   #who { position: absolute; left: 50%; top: calc(max(10px, env(safe-area-inset-top)) + 62px); transform: translate(-50%, -6px); padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12.5px; z-index: 4; opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
   #who.show { opacity: 1; transform: translate(-50%, 0); }
   #who i { width: 7px; height: 7px; border-radius: 50%; background: var(--agent); animation: blink 1.2s infinite; }
+  #who.idle i { animation: none; }
   #who.you i { background: var(--you); animation: none; }
 
   /* The dock: a few round buttons, more behind ⋯. */
@@ -52,6 +53,16 @@
   button:active { background: rgba(255,255,255,.12); }
   button.on { color: #fff; background: rgba(96, 165, 250, .22); }
   button.on span { color: #cfe1ff; }
+  #ctrl { flex-direction: row; min-width: 0; padding: 8px 14px; gap: 6px; font-weight: 500; white-space: nowrap; }
+  #ctrl svg { width: 18px; height: 18px; }
+  #ctrl span { font-size: 13px; }
+  #ctrl.to-agent { background: rgba(52, 211, 153, .16); color: #a7f3d0; }
+  #ctrl.to-agent span { color: #d1fae5; }
+  #ctrl.to-agent:hover { background: rgba(52, 211, 153, .24); }
+  #ctrl.to-owner { background: rgba(244, 114, 182, .18); color: #fbcfe8; }
+  #ctrl.to-owner span { color: #fce7f3; }
+  #ctrl.to-owner:hover { background: rgba(244, 114, 182, .26); }
+  #dock .sep { width: 1px; align-self: stretch; margin: 6px 2px; background: var(--edge); }
   #more button { flex-direction: row; min-width: 0; padding: 8px 12px; gap: 6px; }
   #more button span { font-size: 13px; color: var(--ink); }
   .phone-only, .touch-only, .sound-only { display: none !important; }
@@ -96,6 +107,8 @@
   <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>还原大小</span></button>
 </div>
 <div id="dock" class="glass">
+  <button id="ctrl" class="to-agent" title="切换控制权"><svg id="ctrlIcon" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg><span id="ctrlText">交给助理</span></button>
+  <i class="sep"></i>
   <button class="phone-only" data-key="back" title="返回"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span>返回</span></button>
   <button id="kb" class="touch-only" title="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg><span>键盘</span></button>
   <button id="sound" class="sound-only" title="声音"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path id="waves" d="M16 9a4 4 0 0 1 0 6m2.5-8.5a7.5 7.5 0 0 1 0 11" style="display:none"/><path id="mute" d="m16 9 5 6m0-6-5 6"/></svg><span>声音</span></button>
@@ -139,6 +152,12 @@
     }).catch(() => {}));
   }
   const viaRelay = async (event) => { const out = await seal(event); if (ws && ws.readyState === 1) ws.send(out); };
+  // Pre-sealed so pagehide can flush it synchronously before the browser tears down the page.
+  const byePacket = await seal({ t: "bye" });
+  addEventListener("pagehide", () => {
+    if (over) return;
+    try { if (dc && dc.readyState === "open") dc.send(byePacket); else if (ws && ws.readyState === 1) ws.send(byePacket); } catch {}
+  });
 
   const stage = $("stage"), box = $("box"), canvas = $("screen"), video = $("video"), pen = canvas.getContext("2d"), keys = $("keys");
   function shown() { if (everShown) return; everShown = true; box.classList.add("live"); $("wait").classList.add("gone"); }
@@ -186,18 +205,40 @@
   let tipTimer = 0;
   function tip(text, ms = 4000) { $("tip").textContent = text; $("tip").style.opacity = 1; clearTimeout(tipTimer); tipTimer = setTimeout(() => ($("tip").style.opacity = 0), ms); }
 
-  // ---- who is at the controls, how many are watching ----
+  // ---- who is at the controls (continuous toggle: "owner" ↔ "agent"), how many are watching ----
+  let control = "owner", warnAt = 0;
+  function renderControl(agentActive = false) {
+    document.body.classList.toggle("watching", control !== "owner");
+    const btn = $("ctrl");
+    if (control === "owner") {
+      btn.className = "to-agent";
+      $("ctrlIcon").innerHTML = '<path d="M5 12h14m-6-6 6 6-6 6"/>';
+      $("ctrlText").textContent = "交给助理";
+    } else {
+      btn.className = "to-owner";
+      $("ctrlIcon").innerHTML = '<path d="M5 3l14 9-7 1.5L9 21z"/>';
+      $("ctrlText").textContent = "接管";
+    }
+    const who = $("who");
+    if (control === "owner") { who.className = "glass show you"; $("whoText").textContent = "你在接管"; }
+    else if (agentActive) { who.className = "glass show"; $("whoText").textContent = "助理正在操作"; }
+    else { who.className = "glass show idle"; $("whoText").textContent = "助理控制中"; }
+  }
+  const needControl = () => {
+    if (control === "owner") return false;
+    if (performance.now() - warnAt > 2500) { warnAt = performance.now(); tip("助理控制中 · 点下方「接管」开始操作", 2500); }
+    return true;
+  };
   function status(s) {
     const n = Number(s.viewers) || 0;
     if (s.source && s.source !== "ok") { $("waitText").textContent = s.source === "waking" ? "手机那头休眠了,正在叫醒…" : "手机那头连不上,正在重试…"; $("wait").classList.remove("gone"); }
     else if (everShown) $("wait").classList.add("gone");
     $("many").textContent = `${n} 处在看`;
     $("many").classList.toggle("show", n > 1);
-    const who = $("who");
-    if (s.agent) { who.className = "glass show"; $("whoText").textContent = "助理正在操作"; }
-    else if (s.owner) { who.className = "glass show you"; $("whoText").textContent = "你在操作 · 助理先停手"; }
-    else who.className = "glass";
+    if (s.control === "owner" || s.control === "agent") control = s.control;
+    renderControl(!!s.agent);
   }
+  renderControl(false);
 
   // ---- how the line is doing ----
   const pings = new Map();
@@ -469,6 +510,7 @@
     if (video.paused && video.srcObject) video.play().catch(() => {});
     if (e.pointerType !== "touch") {
       e.preventDefault();
+      if (needControl()) return;
       keys.focus({ preventScroll: true });
       const p = at(e);
       if (!inside(p) || button) return;
@@ -482,7 +524,9 @@
     cancelAnimationFrame(glide);
     fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     stage.setPointerCapture(e.pointerId);
-    if (fingers.size === 1 && fingerThrough) {
+    if (fingers.size === 1 && control !== "owner") {
+      touch = { mode: "watch", x: e.clientX, y: e.clientY };
+    } else if (fingers.size === 1 && fingerThrough) {
       const p = at(e);
       touch = { mode: inside(p) ? "finger" : "none", last: p, x: e.clientX, y: e.clientY };
       if (touch.mode === "finger") { moving = null; placeKeys(e); mouse("down", p, { count: 1 }); }
@@ -501,7 +545,7 @@
   });
   stage.addEventListener("pointermove", (e) => {
     if (over) return;
-    if (e.pointerType !== "touch") { const p = at(e); if (button ? button.id === e.pointerId : inside(p)) move(clamp(p)); return; }
+    if (e.pointerType !== "touch") { if (control !== "owner") return; const p = at(e); if (button ? button.id === e.pointerId : inside(p)) move(clamp(p)); return; }
     const f = fingers.get(e.pointerId);
     if (!f || !touch) return;
     const dx = e.clientX - f.x, dy = e.clientY - f.y;
@@ -516,7 +560,7 @@
       return;
     }
     if (touch.mode === "finger") { touch.last = clamp(at(e)); move(touch.last); return; }
-    if (touch.mode === "none") return;
+    if (touch.mode === "none" || touch.mode === "watch") return;
     const far = Math.hypot(e.clientX - touch.x, e.clientY - touch.y) > 9;
     if (touch.mode === "tap" && far) { clearTimeout(touch.timer); touch.mode = "scroll"; }
     else if (touch.mode === "press" && far) { touch.mode = "drag"; mouse("down", touch.start, { count: 1 }); }
@@ -535,6 +579,7 @@
     if (fingers.size) return;   // the last finger to leave ends the gesture
     const t = touch; touch = null;
     clearTimeout(t.timer);
+    if (t.mode === "watch") { needControl(); return; }
     if (t.mode === "finger") { moveNow(); mouse("up", clamp(at(e))); return; }
     if (e.type === "pointercancel") { if (t.mode === "drag") mouse("up", t.last); return; }
     if (t.mode === "tap") { const n = presses(e); placeKeys(e); mouse("down", t.start, { count: n }); mouse("up", t.start, { count: n }); }
@@ -554,6 +599,7 @@
   stage.addEventListener("wheel", (e) => {
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) return zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY / 120));
+    if (needControl()) return;
     const unit = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 400 : 1, p = at(e);
     if (inside(p)) scrollBy(p, e.deltaX * unit, e.deltaY * unit);
   }, { passive: false });
@@ -570,6 +616,7 @@
     if (composing) return;
     const v = keys.value;
     if (v === HOLD) return;
+    if (needControl()) { rest(); return; }
     if (!v.includes(HOLD) && v.length === 0) send({ t: "key", combo: "delete" });
     else {
       const parts = v.split(HOLD).join("").split("\n");
@@ -590,26 +637,37 @@
     // On a keyboard without a command key, ctrl stands in for it.
     const mods = [(e.metaKey || (!isMac && e.ctrlKey)) && "cmd", isMac && e.ctrlKey && "ctrl", e.altKey && "alt"].filter(Boolean);
     const withShift = (name) => [...mods, e.shiftKey && "shift", name].filter(Boolean).join("+");
-    if (NAMED[e.key]) { e.preventDefault(); return send({ t: "key", combo: withShift(NAMED[e.key]) }); }
+    if (NAMED[e.key]) { if (needControl()) return; e.preventDefault(); return send({ t: "key", combo: withShift(NAMED[e.key]) }); }
     if (e.key.length !== 1) return;
     if (mods.includes("cmd") || mods.includes("ctrl")) {
       const letter = e.key.toLowerCase();
-      if (letter === "v" && !e.shiftKey && !e.altKey) { if (document.activeElement !== keys) keys.focus({ preventScroll: true }); return; }   // this device's clipboard is pasted, below
+      if (letter === "v" && !e.shiftKey && !e.altKey) { if (needControl()) return; if (document.activeElement !== keys) keys.focus({ preventScroll: true }); return; }   // this device's clipboard is pasted, below
       if (letter === "r" && mods.length === 1 && !e.shiftKey) return;   // reloading this page stays possible
+      if (needControl()) return;
       e.preventDefault();
       return send({ t: "key", combo: withShift(letter) });
     }
-    if (document.activeElement !== keys) { e.preventDefault(); send({ t: "type", text: e.key }); if (!touchy) keys.focus({ preventScroll: true }); }
+    if (document.activeElement !== keys) { if (needControl()) return; e.preventDefault(); send({ t: "type", text: e.key }); if (!touchy) keys.focus({ preventScroll: true }); }
   });
   // Pasting types what is on this device's clipboard into the screen over there.
-  keys.addEventListener("paste", (e) => { e.preventDefault(); const text = (e.clipboardData || window.clipboardData)?.getData("text") || ""; if (text) send({ t: "type", text: text.slice(0, 2000) }); });
+  keys.addEventListener("paste", (e) => { e.preventDefault(); if (needControl()) return; const text = (e.clipboardData || window.clipboardData)?.getData("text") || ""; if (text) send({ t: "type", text: text.slice(0, 2000) }); });
 
   // The buttons. They do not take the keyboard away.
   for (const b of document.querySelectorAll("#dock button, #more button")) b.addEventListener("pointerdown", (e) => e.preventDefault());
-  for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => send({ t: "key", combo: b.dataset.key });
-  $("kb").onclick = () => { if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true }); };
+  $("ctrl").onclick = () => {
+    if (over) return;
+    closeMore();
+    const next = control === "owner" ? "agent" : "owner";
+    control = next;
+    renderControl(false);
+    send({ t: "control", who: next });
+    if (next === "agent") { keys.blur(); tip("已交给助理 · 随时可点「接管」介入", 3500); }
+    else { if (!touchy) keys.focus({ preventScroll: true }); tip("你已接管 · 弄完点「交给助理」", 3500); }
+  };
+  for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => { if (!needControl()) send({ t: "key", combo: b.dataset.key }); };
+  $("kb").onclick = () => { if (needControl()) return; if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true }); };
   $("extra").onclick = () => { const on = !$("more").classList.contains("show"); $("more").classList.toggle("show", on); $("extra").classList.toggle("on", on); };
-  $("paste").onclick = async () => { try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板:点「键盘」,再用键盘上的粘贴"); } };
+  $("paste").onclick = async () => { if (needControl()) return; try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板:点「键盘」,再用键盘上的粘贴"); } };
   $("fit").onclick = () => { view.z = 1; layout(); closeMore(); };
   setSound(false);
   if (!touchy) keys.focus({ preventScroll: true });

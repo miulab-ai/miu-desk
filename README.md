@@ -110,8 +110,10 @@ broker's words.
 
 Some steps are the owner's: a password, a verification code, a payment. `win.handOff()` (or
 `miu-desk handoff <app>` from the shell) gives a window to them, and with a relay configured it
-returns a link the agent can send them. Opened on a phone or any browser, the link shows that one
-window and passes their taps and typing on to it; a "done" button gives it back.
+returns a link the agent can send them. Opened on a phone or any browser, the link stays open for
+as long as the task lasts; a continuous control toggle ("交给助理" ↔ "接管") lets the owner hand
+control back to the agent, watch it work, and take control again any number of times without closing
+the page.
 
 The whole screen can be handed off as well: `miu-desk handoff --screen [--front <app>|--front-last]`
 (`handOffScreen(reason, { front })` in a script) brings an app (or the last window) to the front

@@ -20,7 +20,7 @@ import fs from "node:fs";
 import { join, resolve } from "node:path";
 
 import { HOME, RUN, DESK_SOCK, HOLDER, OUT, NAME, chord, readJson, rpc } from "./base.mjs";
-import { startHandoff, stopHandoff } from "./handoff.mjs";
+import { ownerHasControl, startHandoff, stopHandoff } from "./handoff.mjs";
 export { HOME };
 const BROKER = process.env.MIU_DESK_BROKER || "";
 
@@ -238,6 +238,7 @@ class Window {
 
   // Every action returns a receipt: what was dispatched and how. It does not say what the app did with it.
   async #act(action, target, req) {
+    if (ownerHasControl()) throw new DeskError("the owner has control on the hand-off page; wait until they hand control back (reading the screen still works).", "DESK_OWNER_BUSY");
     await lease();
     const moved = await this.#rebind();
     const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
@@ -298,6 +299,7 @@ class Window {
   async menu(path = "") {
     const steps = String(path).split(">").map((s) => s.trim()).filter(Boolean);
     if (!steps.length) return (await desk({ cmd: "menu", app: this.bundle || this.app, path: [], list: true })).text || "";
+    if (steps.length >= 2 && ownerHasControl()) throw new DeskError("the owner has control on the hand-off page; wait until they hand control back (reading the screen still works).", "DESK_OWNER_BUSY");
     await lease();
     const res = await desk({ cmd: "menu", app: this.bundle || this.app, path: steps });
     if (res.text !== undefined) return res.text;

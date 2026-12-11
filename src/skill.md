@@ -108,9 +108,11 @@ const { ownerOperated } = await win.takeBack();
 owner's browser, on any device and from anywhere, the link shows that window live and passes their
 mouse, touch and typing to it. It can be opened again and again, on several devices at once, until
 `takeBack()` (or the end of the task it was made for); handing off the same window again gives the
-same link (`again: true`). There is no "done" button: what the owner does on it (opened it, is
-operating, stopped for a while, closed it) is told to the task (config `handoff.event`), and you
-look at the window to see whether their part is done. `url` is `null` when no relay is configured. What the owner types is not returned or
+same link (`again: true`) and returns control to the owner. The page has a continuous control toggle
+("交给助理" ↔ "接管") that switches control back and forth without closing the link: what the owner
+does (opened it, operating, handed control back, took control, closed it) is told to the task
+(config `handoff.event`). While the owner holds control, acting on the screen fails with
+`DESK_OWNER_BUSY` (reading still works). `url` is `null` when no relay is configured. What the owner types is not returned or
 logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
 refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its
 window to the owner without the script seeing or operating it; `await takeBack()` ends it.
@@ -141,12 +143,13 @@ after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [fil
 - Apps the owner has closed to agents (by default: terminals, password managers, System Settings,
   Keychain Access): `app()` fails and says so. They can still be handed to the owner: `handOff(name, reason)`.
 - Typing or filling into a password field: the error says it is the owner's to type. `handOff()`.
-- Acting while another task holds the screen (`DESK_BUSY`).
+- Acting while another task holds the screen (`DESK_BUSY`), or while the owner holds control on the
+  hand-off page (`DESK_OWNER_BUSY`; reading still works).
 
 ## Errors
 
 A failed call throws a `DeskError`; an uncaught one ends the script and prints `CODE: message`.
 The message says what the situation is and what can be done. Codes: `DESK_NOT_FOUND`,
 `DESK_AMBIGUOUS`, `DESK_NOT_ACTIONABLE`, `DESK_WAIT_TIMEOUT`, `DESK_NO_WINDOW`, `DESK_NO_TREE`,
-`DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
+`DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_OWNER_BUSY`, `DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
 `DESK_NOT_RUNNING`, `DESK_FAILED` (anything the helper itself refused, in its words).
