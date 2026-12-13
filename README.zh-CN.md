@@ -8,7 +8,7 @@
 ![macOS](https://img.shields.io/badge/platform-macOS-000000?logo=apple)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-339933)
 
-<p align="center"><img src="docs/hero.png" alt="左：Agent 用 miu-desk 脚本操作的 macOS 计算器实拍。右：手机浏览器通过端到端加密 WebRTC 打开的实时交接页面，显示控制权状态与「Return to agent」按钮。" width="640"></p>
+<p align="center"><img src="docs/hero.png" alt="左：Mac 上遇到登录页的浏览器窗口实拍。右：手机浏览器通过端到端加密 WebRTC 打开的实时交接页面，显示 Sign in to continue、控制权状态与 Return to agent 按钮。" width="640"></p>
 
 Miu Desk 沿用了浏览器自动化脚本的接口习惯（`click`、`fill`、`press`、`waitForSelector`、`mouse`、`keyboard` 与同类选择器语法）。标准 macOS 应用通过无障碍树精准读写；画布、游戏和跨平台应用则无缝配合截图与键鼠坐标。底层仅调用 macOS 公开 API（Accessibility、ScreenCaptureKit、VideoToolbox）。
 

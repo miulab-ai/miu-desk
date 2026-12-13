@@ -8,7 +8,7 @@ English | [简体中文](README.zh-CN.md)
 ![macOS](https://img.shields.io/badge/platform-macOS-000000?logo=apple)
 ![Node](https://img.shields.io/badge/node-%3E%3D22-339933)
 
-<p align="center"><img src="docs/hero.png" alt="Left: macOS Calculator operated on your Mac by a miu-desk script. Right: the live end-to-end encrypted WebRTC hand-off page open on a phone with You have control and Return to agent." width="640"></p>
+<p align="center"><img src="docs/hero.png" alt="Left: a browser sign-in window on your Mac. Right: the live end-to-end encrypted WebRTC hand-off page open on a phone with Sign in to continue, You have control, and Return to agent." width="640"></p>
 
 A window is operated the way a browser automation script operates a page: the same method names
 (`click`, `fill`, `press`, `waitForSelector`, `mouse`, `keyboard`) and selector spellings. Standard
