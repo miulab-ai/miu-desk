@@ -22,8 +22,9 @@
   #box.video #video { visibility: visible; }
   #box.video #screen { visibility: hidden; }
 
-  /* The top: where this is, why, and how the line is doing. */
-  #top { position: absolute; left: 50%; top: max(10px, env(safe-area-inset-top)); transform: translateX(-50%); max-width: min(560px, calc(100% - 20px)); display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 12px; border-radius: 16px; z-index: 4; pointer-events: none; }
+  /* The top HUD: where this is, why, how the line is doing, and who is at the controls. */
+  #hud { position: absolute; left: 50%; top: max(10px, env(safe-area-inset-top)); transform: translateX(-50%); max-width: calc(100% - 20px); display: flex; flex-direction: column; align-items: center; gap: 6px; z-index: 4; pointer-events: none; }
+  #top { max-width: min(560px, 100%); display: flex; align-items: center; gap: 10px; padding: 7px 14px 7px 12px; border-radius: 16px; }
   #dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--dim); box-shadow: 0 0 0 3px rgba(255,255,255,.06); transition: background .3s; }
   #dot.ok { background: var(--ok); } #dot.slow { background: var(--slow); } #dot.bad { background: var(--bad); animation: blink 1s infinite; }
   @keyframes blink { 50% { opacity: .35; } }
@@ -36,8 +37,8 @@
   #many.show { display: inline-block; }
 
   /* Who is at the controls. */
-  #who { position: absolute; left: 50%; top: calc(max(10px, env(safe-area-inset-top)) + 62px); transform: translate(-50%, -6px); padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12.5px; z-index: 4; opacity: 0; transition: opacity .25s, transform .25s; pointer-events: none; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
-  #who.show { opacity: 1; transform: translate(-50%, 0); }
+  #who { transform: translateY(-4px); padding: 5px 12px 5px 10px; border-radius: 999px; font-size: 12.5px; opacity: 0; transition: opacity .25s, transform .25s; display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+  #who.show { opacity: 1; transform: translateY(0); }
   #who i { width: 7px; height: 7px; border-radius: 50%; background: var(--agent); animation: blink 1.2s infinite; }
   #who.idle i { animation: none; }
   #who.you i { background: var(--you); animation: none; }
@@ -94,8 +95,10 @@
   <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard input"></textarea>
   <div id="shield" class="glass"><b id="shieldTitle">Protected screen</b><p id="shieldBody">This page blocks screen capture (common on sign-in and payment screens), so it appears black and input cannot reach it. Ask the agent to move it to the phone's main screen.</p></div>
 </div>
-<div id="top" class="glass"><i id="dot"></i><div id="what"><div id="name">Hand-off</div><div id="why"></div></div><span id="many"></span><span id="line"></span></div>
-<div id="who" class="glass"><i></i><span id="whoText"></span></div>
+<div id="hud">
+  <div id="top" class="glass"><i id="dot"></i><div id="what"><div id="name">Hand-off</div><div id="why"></div></div><span id="many"></span><span id="line"></span></div>
+  <div id="who" class="glass"><i></i><span id="whoText"></span></div>
+</div>
 <div id="tip" class="glass"></div>
 <div id="more" class="glass">
   <button data-key="return"><svg viewBox="0 0 24 24"><path d="M20 5v7a3 3 0 0 1-3 3H6"/><path d="m10 11-4 4 4 4"/></svg><span data-i="kReturn">Enter</span></button>
