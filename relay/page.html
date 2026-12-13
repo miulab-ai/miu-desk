@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="theme-color" content="#0b0b0e">
-<title>交接</title>
+<title>Hand-off</title>
 <style>
   :root { color-scheme: dark; --bg: #0b0b0e; --glass: rgba(28, 28, 34, .72); --edge: rgba(255, 255, 255, .09); --ink: #f2f2f5; --dim: #a1a1ab; --ok: #34d399; --slow: #fbbf24; --bad: #f87171; --agent: #60a5fa; --you: #f472b6; }
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -90,41 +90,101 @@
 <body>
 <div id="stage">
   <div id="box"><canvas id="screen" width="2" height="2"></canvas><video id="video" autoplay muted playsinline webkit-playsinline x5-playsinline x5-video-player-type="h5-page" disablepictureinpicture></video></div>
-  <div id="wait"><div class="spin"></div><div id="waitText">正在连接…</div></div>
-  <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="键盘输入"></textarea>
-  <div id="shield" class="glass"><b>这一页看不到</b><p>它设了防截屏(登录、支付页常这样),这里是黑的,点击和按键也传不过去。请让助理把它交到手机本机的屏幕上。</p></div>
+  <div id="wait"><div class="spin"></div><div id="waitText">Connecting…</div></div>
+  <textarea id="keys" rows="1" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard input"></textarea>
+  <div id="shield" class="glass"><b id="shieldTitle">Protected screen</b><p id="shieldBody">This page blocks screen capture (common on sign-in and payment screens), so it appears black and input cannot reach it. Ask the agent to move it to the phone's main screen.</p></div>
 </div>
-<div id="top" class="glass"><i id="dot"></i><div id="what"><div id="name">交接</div><div id="why"></div></div><span id="many"></span><span id="line"></span></div>
+<div id="top" class="glass"><i id="dot"></i><div id="what"><div id="name">Hand-off</div><div id="why"></div></div><span id="many"></span><span id="line"></span></div>
 <div id="who" class="glass"><i></i><span id="whoText"></span></div>
 <div id="tip" class="glass"></div>
 <div id="more" class="glass">
-  <button data-key="return"><svg viewBox="0 0 24 24"><path d="M20 5v7a3 3 0 0 1-3 3H6"/><path d="m10 11-4 4 4 4"/></svg><span>回车</span></button>
-  <button data-key="delete"><svg viewBox="0 0 24 24"><path d="M21 5H9l-6 7 6 7h12z"/><path d="m16 9-5 6m0-6 5 6"/></svg><span>退格</span></button>
+  <button data-key="return"><svg viewBox="0 0 24 24"><path d="M20 5v7a3 3 0 0 1-3 3H6"/><path d="m10 11-4 4 4 4"/></svg><span data-i="kReturn">Enter</span></button>
+  <button data-key="delete"><svg viewBox="0 0 24 24"><path d="M21 5H9l-6 7 6 7h12z"/><path d="m16 9-5 6m0-6 5 6"/></svg><span data-i="kDelete">Backspace</span></button>
   <button data-key="tab"><svg viewBox="0 0 24 24"><path d="M3 12h14m-4-4 4 4-4 4M21 6v12"/></svg><span>Tab</span></button>
   <button data-key="escape"><svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg><span>Esc</span></button>
-  <button data-key="cmd+a"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 12h8M8 15h5"/></svg><span>全选</span></button>
-  <button id="paste"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/></svg><span>粘贴</span></button>
-  <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span>还原大小</span></button>
+  <button data-key="cmd+a"><svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 12h8M8 15h5"/></svg><span data-i="kAll">Select all</span></button>
+  <button id="paste"><svg viewBox="0 0 24 24"><rect x="6" y="4" width="12" height="17" rx="2"/><path d="M9 4V3h6v1"/></svg><span data-i="kPaste">Paste</span></button>
+  <button id="fit"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg><span data-i="kFit">Reset zoom</span></button>
 </div>
 <div id="dock" class="glass">
-  <button id="ctrl" class="to-agent" title="切换控制权"><svg id="ctrlIcon" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg><span id="ctrlText">交给助理</span></button>
+  <button id="ctrl" class="to-agent" title="Toggle control"><svg id="ctrlIcon" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg><span id="ctrlText">Return to agent</span></button>
   <i class="sep"></i>
-  <button class="phone-only" data-key="back" title="返回"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span>返回</span></button>
-  <button id="kb" class="touch-only" title="键盘"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg><span>键盘</span></button>
-  <button id="sound" class="sound-only" title="声音"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path id="waves" d="M16 9a4 4 0 0 1 0 6m2.5-8.5a7.5 7.5 0 0 1 0 11" style="display:none"/><path id="mute" d="m16 9 5 6m0-6-5 6"/></svg><span>声音</span></button>
-  <button id="extra" title="更多"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/></svg><span>更多</span></button>
+  <button class="phone-only" data-key="back" title="Back"><svg viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></svg><span data-i="back">Back</span></button>
+  <button id="kb" class="touch-only" title="Keyboard"><svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg><span data-i="kb">Keyboard</span></button>
+  <button id="sound" class="sound-only" title="Sound"><svg viewBox="0 0 24 24"><path d="M11 5 6 9H3v6h3l5 4z"/><path id="waves" d="M16 9a4 4 0 0 1 0 6m2.5-8.5a7.5 7.5 0 0 1 0 11" style="display:none"/><path id="mute" d="m16 9 5 6m0-6-5 6"/></svg><span data-i="sound">Sound</span></button>
+  <button id="extra" title="More"><svg viewBox="0 0 24 24"><circle cx="6" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="18" cy="12" r="1.2"/></svg><span data-i="more">More</span></button>
 </div>
 <div id="msg"><b id="msgTitle"></b><p id="msgText"></p></div>
 <script>
 (async () => {
   const $ = (id) => document.getElementById(id);
+  const params = new URLSearchParams(location.hash.slice(1));
+  const langParam = params.get("lang");
+  const zh = langParam ? /^zh\b/i.test(langParam) : /^zh\b/i.test(navigator.language || "");
+  document.documentElement.lang = zh ? "zh" : "en";
+  const T = zh ? {
+    title: "交接", connecting: "正在连接…", waiting: "等画面过来…", keysLabel: "键盘输入",
+    shieldTitle: "这一页看不到", shieldBody: "它设了防截屏(登录、支付页常这样),这里是黑的,点击和按键也传不过去。请让助理把它交到手机本机的屏幕上。",
+    kReturn: "回车", kDelete: "退格", kAll: "全选", kPaste: "粘贴", kFit: "还原大小",
+    back: "返回", kb: "键盘", sound: "声音", more: "更多", toggleTitle: "切换控制权",
+    toAgent: "交给助理", toOwner: "接管", youCtrl: "你在接管", agentActing: "助理正在操作", agentCtrl: "助理控制中",
+    needCtrl: "助理控制中 · 点下方「接管」开始操作",
+    gaveAgent: "已交给助理 · 随时可点「接管」介入", tookOver: "你已接管 · 弄完点「交给助理」",
+    phoneTip: "手指直接操作手机 · 双指缩放画面",
+    labelPhone: "家里的手机", labelScreen: "这台电脑的屏幕",
+    waking: "手机那头休眠了,正在叫醒…", lost: "手机那头连不上,正在重试…",
+    viewers: (n) => `${n} 处在看`, reconnecting: "重连中", direct: "直连", relay: "中转", fps: (r) => `${r} 帧/秒`,
+    soundOn: "声音已打开(只在这里放,手机本身不出声)", soundOff: "声音已关",
+    noDecoder: "这个浏览器解不了中转来的视频,请换新版的 Chrome、Edge 或 Safari。",
+    noKeyTitle: "链接不完整", noKeyBody: "缺少 # 后面的部分。请让助理重新发一个。",
+    noCryptoTitle: "这个浏览器打不开", noCryptoBody: "它不支持加密连接,请换一个浏览器再试。",
+    badKeyTitle: "打不开画面", badKeyBody: "这个链接的密钥不对。请让助理重新发一个。",
+    endedTitle: "交接结束了", endedBody: "可以关掉这个页面。",
+    expiredTitle: "链接已经失效", expiredBody: "助理那边已经不在用它了。需要的话请让助理重新发一个。",
+    tooManyTitle: "打开的地方太多了", tooManyBody: "这个链接同时开着的页面太多。关掉别处的,再刷新这一页。",
+    droppedTitle: "连接断了", droppedBody: "请刷新这一页;还不行的话,回到聊天里让助理重新发链接。",
+    pasteBlocked: "这个浏览器不让读剪贴板:点「键盘」,再用键盘上的粘贴",
+  } : {
+    title: "Hand-off", connecting: "Connecting…", waiting: "Waiting for screen…", keysLabel: "Keyboard input",
+    shieldTitle: "Protected screen", shieldBody: "This page blocks screen capture (common on sign-in and payment screens), so it appears black and input cannot reach it. Ask the agent to move it to the phone's main screen.",
+    kReturn: "Enter", kDelete: "Backspace", kAll: "Select all", kPaste: "Paste", kFit: "Reset zoom",
+    back: "Back", kb: "Keyboard", sound: "Sound", more: "More", toggleTitle: "Toggle control",
+    toAgent: "Return to agent", toOwner: "Take over", youCtrl: "You have control", agentActing: "Agent is acting", agentCtrl: "Agent in control",
+    needCtrl: "Agent in control · tap \"Take over\" below to operate",
+    gaveAgent: "Returned to agent · tap \"Take over\" anytime", tookOver: "You have control · tap \"Return to agent\" when done",
+    phoneTip: "Touch operates the phone · pinch with two fingers to zoom",
+    labelPhone: "Phone", labelScreen: "Mac screen",
+    waking: "Phone is asleep, waking it…", lost: "Phone unreachable, retrying…",
+    viewers: (n) => `${n} watching`, reconnecting: "Reconnecting", direct: "Direct", relay: "Relayed", fps: (r) => `${r} fps`,
+    soundOn: "Sound on (plays here only, phone stays silent)", soundOff: "Sound off",
+    noDecoder: "This browser cannot decode relayed video. Please try a recent Chrome, Edge, or Safari.",
+    noKeyTitle: "Incomplete link", noKeyBody: "Missing the # key fragment. Ask the agent to send a fresh link.",
+    noCryptoTitle: "Unsupported browser", noCryptoBody: "This browser does not support WebCrypto. Please try another browser.",
+    badKeyTitle: "Cannot decrypt screen", badKeyBody: "The key in this link does not match. Ask the agent for a new link.",
+    endedTitle: "Hand-off ended", endedBody: "You can close this tab.",
+    expiredTitle: "Link expired", expiredBody: "The agent is no longer using this hand-off. Ask for a new link if needed.",
+    tooManyTitle: "Too many viewers", tooManyBody: "Too many tabs have this link open. Close another one and reload.",
+    droppedTitle: "Connection lost", droppedBody: "Reload this page, or ask the agent for a new link.",
+    pasteBlocked: "Clipboard read blocked by this browser: open Keyboard and paste there",
+  };
+  document.title = T.title;
+  $("waitText").textContent = T.connecting;
+  $("keys").setAttribute("aria-label", T.keysLabel);
+  $("shieldTitle").textContent = T.shieldTitle;
+  $("shieldBody").textContent = T.shieldBody;
+  $("name").textContent = T.title;
+  $("ctrl").title = T.toggleTitle;
+  for (const el of document.querySelectorAll("[data-i]")) {
+    const v = T[el.dataset.i];
+    if (v) { el.textContent = v; if (el.parentElement?.tagName === "BUTTON") el.parentElement.title = v; }
+  }
   const say = (title, text = "") => { $("msgTitle").textContent = title; $("msgText").textContent = text; $("msg").classList.add("show"); };
   const id = location.pathname.split("/")[2];
-  const k = new URLSearchParams(location.hash.slice(1)).get("k");
+  const k = params.get("k");
   // #…&relay=1: never connect directly (to try the way through the relay).
-  const relayOnly = new URLSearchParams(location.hash.slice(1)).get("relay") === "1";
-  if (!k) return say("链接不完整", "缺少 # 后面的部分。请让助理重新发一个。");
-  if (!window.crypto || !crypto.subtle) return say("这个浏览器打不开", "它不支持加密连接,请换一个浏览器再试。");
+  const relayOnly = params.get("relay") === "1";
+  if (!k) return say(T.noKeyTitle, T.noKeyBody);
+  if (!window.crypto || !crypto.subtle) return say(T.noCryptoTitle, T.noCryptoBody);
   const raw = Uint8Array.from(atob(k.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
   const key = await crypto.subtle.importKey("raw", raw, "AES-GCM", false, ["encrypt", "decrypt"]);
   const base = `/h/${id}`;
@@ -192,48 +252,49 @@
   fitBody();
   // A screen that takes touches (a phone): one finger goes down, moves and comes up over there as it does here.
   let fingerThrough = false;
-  function phone(on) { if (on === fingerThrough) return; fingerThrough = on; phoneLike = on; document.body.classList.toggle("phone", on); layout(); if (on && touchy) tip("手指直接操作手机 · 双指缩放画面", 5000); }
+  function phone(on) { if (on === fingerThrough) return; fingerThrough = on; phoneLike = on; document.body.classList.toggle("phone", on); layout(); if (on && touchy) tip(T.phoneTip, 5000); }
   function setSize(w, h) { if (w > 0 && h > 0 && (size.w !== w || size.h !== h)) { size = { w, h }; layout(); } }
-  const LABEL = { phone: "家里的手机", screen: "这台电脑的屏幕", window: "" };
+  const LABEL = { phone: T.labelPhone, screen: T.labelScreen, window: "" };
   function title(head) {
     const label = LABEL[head.screen] ?? "";
     const app = head.title || head.app || "";
-    $("name").textContent = label && app && app !== "手机" ? `${label} · ${app}` : label || app || "交接";
+    $("name").textContent = label && app && app !== "手机" && app !== "Phone" ? `${label} · ${app}` : label || app || T.title;
     $("why").textContent = head.reason || "";
-    document.title = `交接 · ${$("name").textContent}`;
+    document.title = `${T.title} · ${$("name").textContent}`;
   }
   let tipTimer = 0;
   function tip(text, ms = 4000) { $("tip").textContent = text; $("tip").style.opacity = 1; clearTimeout(tipTimer); tipTimer = setTimeout(() => ($("tip").style.opacity = 0), ms); }
 
   // ---- who is at the controls (continuous toggle: "owner" ↔ "agent"), how many are watching ----
-  let control = "owner", warnAt = 0;
+  let control = "owner", warnAt = 0, sourceState = "ok";
   function renderControl(agentActive = false) {
     document.body.classList.toggle("watching", control !== "owner");
     const btn = $("ctrl");
     if (control === "owner") {
       btn.className = "to-agent";
       $("ctrlIcon").innerHTML = '<path d="M5 12h14m-6-6 6 6-6 6"/>';
-      $("ctrlText").textContent = "交给助理";
+      $("ctrlText").textContent = T.toAgent;
     } else {
       btn.className = "to-owner";
       $("ctrlIcon").innerHTML = '<path d="M5 3l14 9-7 1.5L9 21z"/>';
-      $("ctrlText").textContent = "接管";
+      $("ctrlText").textContent = T.toOwner;
     }
     const who = $("who");
-    if (control === "owner") { who.className = "glass show you"; $("whoText").textContent = "你在接管"; }
-    else if (agentActive) { who.className = "glass show"; $("whoText").textContent = "助理正在操作"; }
-    else { who.className = "glass show idle"; $("whoText").textContent = "助理控制中"; }
+    if (control === "owner") { who.className = "glass show you"; $("whoText").textContent = T.youCtrl; }
+    else if (agentActive) { who.className = "glass show"; $("whoText").textContent = T.agentActing; }
+    else { who.className = "glass show idle"; $("whoText").textContent = T.agentCtrl; }
   }
   const needControl = () => {
     if (control === "owner") return false;
-    if (performance.now() - warnAt > 2500) { warnAt = performance.now(); tip("助理控制中 · 点下方「接管」开始操作", 2500); }
+    if (performance.now() - warnAt > 2500) { warnAt = performance.now(); tip(T.needCtrl, 2500); }
     return true;
   };
   function status(s) {
     const n = Number(s.viewers) || 0;
-    if (s.source && s.source !== "ok") { $("waitText").textContent = s.source === "waking" ? "手机那头休眠了,正在叫醒…" : "手机那头连不上,正在重试…"; $("wait").classList.remove("gone"); }
+    sourceState = s.source || "ok";
+    if (sourceState !== "ok") { $("waitText").textContent = sourceState === "waking" ? T.waking : T.lost; $("wait").classList.remove("gone"); }
     else if (everShown) $("wait").classList.add("gone");
-    $("many").textContent = `${n} 处在看`;
+    $("many").textContent = T.viewers(n);
     $("many").classList.toggle("show", n > 1);
     if (s.control === "owner" || s.control === "agent") control = s.control;
     renderControl(!!s.agent);
@@ -246,8 +307,8 @@
   function meter() {
     const quiet = performance.now() - lastPong > 7000;
     $("dot").className = quiet ? "bad" : isDirect ? "ok" : "slow";
-    $("line").textContent = quiet ? "重连中" : lag === null ? "" : `${isDirect ? "直连" : "中转"} · ${lag}ms`;
-    $("line").title = `${rate} 帧/秒`;
+    $("line").textContent = quiet ? T.reconnecting : lag === null ? "" : `${isDirect ? T.direct : T.relay} · ${lag}ms`;
+    $("line").title = T.fps(rate);
   }
   setInterval(() => { rate = Math.round(frames / 2); frames = 0; if (pings.size > 5) pings.clear(); const n = ++pingNo; pings.set(n, performance.now()); send({ t: "ping", n }); meter(); }, 2000);
 
@@ -266,7 +327,7 @@
       playhead = 0;
     }
   }
-  $("sound").onclick = () => { setSound(!soundOn); tip(soundOn ? "声音已打开(只在这里放,手机本身不出声)" : "声音已关", 2500); };
+  $("sound").onclick = () => { setSound(!soundOn); tip(soundOn ? T.soundOn : T.soundOff, 2500); };
 
   // ---- video and sound over the direct connection ----
   const live = new MediaStream();
@@ -309,7 +370,7 @@
   }
   function relayVideo(head, data) {
     if (playing) return;   // the direct video is showing
-    if (!window.VideoDecoder) { $("waitText").textContent = "这个浏览器解不了中转来的视频,请换新版的 Chrome、Edge 或 Safari。"; return; }
+    if (!window.VideoDecoder) { $("waitText").textContent = T.noDecoder; return; }
     const gap = lastV && head.v !== lastV + 1;
     lastV = head.v;
     if (gap && !head.k) { vNeedKey = true; askKey(); return; }
@@ -368,11 +429,11 @@
     const buf = new Uint8Array(data);
     let plain;
     try { plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12))); }
-    catch { over = true; return say("打不开画面", "这个链接的密钥不对。请让助理重新发一个。"); }
+    catch { over = true; return say(T.badKeyTitle, T.badKeyBody); }
     const len = new DataView(plain.buffer).getUint32(0);
     const head = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + len)));
     const body = plain.subarray(4 + len);
-    if (head.closed) { over = true; try { pc?.close(); } catch {} return say("交接结束了", head.closed); }
+    if (head.closed) { over = true; try { pc?.close(); } catch {} return say(T.endedTitle, head.closed); }
     if (head.pong) { const sent = pings.get(head.pong); pings.delete(head.pong); isDirect = !!head.direct; lastPong = performance.now(); if (sent) lag = Math.round(performance.now() - sent); return meter(); }
     if (head.rtc) return introduce(head.rtc);
     if (head.status) return status(head.status);
@@ -461,15 +522,15 @@
     w.onclose = (e) => {
       if (ws === w) ws = null;
       if (over) return;
-      if (e.code === 4404 && ++failures > 8) { over = true; return say("链接已经失效", "助理那边已经不在用它了。需要的话请让助理重新发一个。"); }   // the Mac may be a moment behind the link
-      if (e.code === 4410) { over = true; return say("交接结束了", "可以关掉这个页面。"); }
-      if (e.code === 4429) { over = true; return say("打开的地方太多了", "这个链接同时开着的页面太多。关掉别处的,再刷新这一页。"); }
-      if (e.code !== 4404 && ++failures > 30) { over = true; return say("连接断了", "请刷新这一页;还不行的话,回到聊天里让助理重新发链接。"); }
+      if (e.code === 4404 && ++failures > 8) { over = true; return say(T.expiredTitle, T.expiredBody); }   // the Mac may be a moment behind the link
+      if (e.code === 4410) { over = true; return say(T.endedTitle, T.endedBody); }
+      if (e.code === 4429) { over = true; return say(T.tooManyTitle, T.tooManyBody); }
+      if (e.code !== 4404 && ++failures > 30) { over = true; return say(T.droppedTitle, T.droppedBody); }
       setTimeout(frames_, Math.min(5000, 600 * failures + 400));
     };
   }
   addEventListener("online", () => { if (!ws && !over) frames_(); });
-  setInterval(() => { if (!everShown && !over && !/手机那头/.test($("waitText").textContent)) $("waitText").textContent = ws ? "等画面过来…" : "正在连接…"; }, 1500);
+  setInterval(() => { if (!everShown && !over && sourceState === "ok") $("waitText").textContent = ws ? T.waiting : T.connecting; }, 1500);
 
   // ---- the pointer ----
   // Where on the remote screen a point of the page is, in the screen's own points.
@@ -605,7 +666,7 @@
   }, { passive: false });
 
   // ---- the keyboard ----
-  // Typing lands in an unseen text box and goes on from there, so input methods (拼音, 手写,
+  // Typing lands in an unseen text box and goes on from there, so input methods (Pinyin, handwriting,
   // dictation, paste) work as they do anywhere. One unseen character is kept in the box so that
   // an on-screen keyboard's delete key has something to delete and can be noticed.
   const HOLD = "​";
@@ -661,13 +722,13 @@
     control = next;
     renderControl(false);
     send({ t: "control", who: next });
-    if (next === "agent") { keys.blur(); tip("已交给助理 · 随时可点「接管」介入", 3500); }
-    else { if (!touchy) keys.focus({ preventScroll: true }); tip("你已接管 · 弄完点「交给助理」", 3500); }
+    if (next === "agent") { keys.blur(); tip(T.gaveAgent, 3500); }
+    else { if (!touchy) keys.focus({ preventScroll: true }); tip(T.tookOver, 3500); }
   };
   for (const b of document.querySelectorAll("[data-key]")) b.onclick = () => { if (!needControl()) send({ t: "key", combo: b.dataset.key }); };
   $("kb").onclick = () => { if (needControl()) return; if (document.activeElement === keys) keys.blur(); else keys.focus({ preventScroll: true }); };
   $("extra").onclick = () => { const on = !$("more").classList.contains("show"); $("more").classList.toggle("show", on); $("extra").classList.toggle("on", on); };
-  $("paste").onclick = async () => { if (needControl()) return; try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip("这个浏览器不让读剪贴板:点「键盘」,再用键盘上的粘贴"); } };
+  $("paste").onclick = async () => { if (needControl()) return; try { const text = await navigator.clipboard.readText(); if (text) send({ t: "type", text: text.slice(0, 2000) }); } catch { tip(T.pasteBlocked); } };
   $("fit").onclick = () => { view.z = 1; layout(); closeMore(); };
   setSound(false);
   if (!touchy) keys.focus({ preventScroll: true });

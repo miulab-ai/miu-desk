@@ -2,7 +2,23 @@
   "name": "miu-desk",
   "version": "0.1.0",
   "type": "module",
-  "description": "Scripts for an agent to operate the apps of a Mac: accessibility tree or screenshot in, clicks and keys out; and a link that hands a window to its owner.",
+  "license": "Apache-2.0",
+  "description": "One command for an agent to operate Mac apps with short scripts, record the screen, and hand control to its owner via a link.",
+  "homepage": "https://miulab.ai",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/miulab-ai/miu-desk.git"
+  },
+  "keywords": [
+    "macos",
+    "ai-agent",
+    "automation",
+    "accessibility",
+    "desktop",
+    "webrtc",
+    "handoff",
+    "screen-recording"
+  ],
   "bin": {
     "miu-desk": "bin/miu-desk"
   },

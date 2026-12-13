@@ -17,10 +17,12 @@ EOF
 `miu-desk nodejs -e '<code>'` and `miu-desk nodejs file.mjs` also work; `--timeout 300` raises the
 120-second limit of one script.
 
-The script runs in Node.js (ESM): `await import("node:fs/promises")` and the like work. Every
-invocation is a new process: windows stay as they are, JavaScript variables do not. Nothing is
-printed unless the script prints it. Every action returns a receipt (`{ action, target, how }`)
-that says what was dispatched, not what the app did with it; a snapshot shows that.
+The script runs inside an `async` function body in Node.js: top-level `await` works, and Node
+built-in modules are loaded dynamically with `await import("node:fs/promises")` (static top-level
+`import ... from ...` statements are not supported). Every invocation is a new process: windows
+stay as they are, JavaScript variables do not. Nothing is printed unless the script prints it.
+Every action returns a receipt (`{ action, target, how }`) that says what was dispatched, not what
+the app did with it; a snapshot shows that.
 
 A window is operated the way a browser automation script operates a page. It is a small API of
 its own: only what is listed here exists.
@@ -108,11 +110,13 @@ const { ownerOperated } = await win.takeBack();
 owner's browser, on any device and from anywhere, the link shows that window live and passes their
 mouse, touch and typing to it. It can be opened again and again, on several devices at once, until
 `takeBack()` (or the end of the task it was made for); handing off the same window again gives the
-same link (`again: true`) and returns control to the owner. The page has a continuous control toggle ("交给助理" ↔ "接管") that switches control back and forth
-without closing the link: what the owner does (opened it, operating, handed control back, took
-control, idle for 2 minutes after operating, closed it) is told to the task (config `handoff.event`). While the owner holds control, acting on the screen fails with
-`DESK_OWNER_BUSY` (reading still works). `url` is `null` when no relay is configured. What the owner types is not returned or
-logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
+same link (`again: true`) and returns control to the owner. The page has a continuous control toggle
+in the bottom dock (Return to agent ↔ Take over, localized to the browser's language) that switches
+control back and forth without closing the link: what the owner does (opened it, operating, handed
+control back, took control, idle for 2 minutes after operating, closed it) is told to the task
+(config `handoff.event`). While the owner holds control, acting on the screen fails with
+`DESK_OWNER_BUSY` (reading still works). `url` is `null` when no relay is configured. What the owner
+types is not returned or logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
 refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its
 window to the owner without the script seeing or operating it; `await takeBack()` ends it.
 `miu-desk handoff "ego lite" "log in"` and `miu-desk takeback` do the same from the shell.

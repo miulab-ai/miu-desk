@@ -11,14 +11,25 @@ issue for a vulnerability. You will get an answer within a few days.
 ## What the design promises
 
 - Apps on the closed list (terminals, password managers, Keychain Access, System Settings by
-  default) are not operated for an agent.
-- An agent's typing into a password field is refused.
-- A hand-off link shows one window, works in the first browser that opens it, and ends after 15
-  minutes, on "done", or when the agent takes the window back.
-- Pictures and input on a hand-off are sealed with a key the relay never receives.
+  default) are not operated or window-recorded for an agent (`DESK_OFF_LIMITS`).
+- An agent's typing or filling into a password field (`AXRole` or `AXSubrole` `AXSecureTextField`)
+  is refused (`DESK_PASSWORD_FIELD`), and password field values are masked in snapshots.
+- A hand-off link exposes only what was handed off (one window, the whole main display when
+  `--screen` is used, or an explicitly attached `--stream` source), allows up to 8 concurrent
+  viewers, and closes after at most 12 hours or as soon as the agent calls `takeBack()`. Control
+  switches continuously between owner and agent (with agent actions refused as `DESK_OWNER_BUSY`
+  while the owner holds control, automatic return after 2 minutes of inactivity following owner
+  input, or fallback return on page close).
+- Pictures, relayed media, signaling, and input on a hand-off are end-to-end encrypted (AES-256-GCM)
+  with a key kept only on the Mac and in the URL `#k=` fragment, which browsers never send to the
+  relay; direct WebRTC media is encrypted peer-to-peer.
 - What the owner types during a hand-off is not logged and not returned to the agent.
+- The local signing keychain and hand-off state files are created with `0600` permissions.
 
-A report that breaks one of these is exactly what we want to hear.
+Whoever holds the full link (including `#k=`) can view and operate the handed-off screen until it
+ends — treat the link like a live remote-control token and share it only over a private channel.
+
+A report that breaks one of these promises is exactly what we want to hear.
 
 ## Known limits
 

@@ -2,10 +2,12 @@
 
 Thanks for looking. A few things to know before you send a change.
 
-1. **Read the principles first.** [Design principles](https://github.com/miulab-ai/miu-harness/blob/main/docs/principles.md)
-   (in Chinese) say what belongs here and what does not. Most changes that get turned down break
-   one of them: a rule added to a prompt where a tool should have been fixed, a policy made into
-   a config option, a keyword check where the agent should decide.
+1. **Design principles.** Keep changes aligned with how Miu Desk is built:
+   - Give atomic capabilities and clear facts; do not add workflow coaching into prompts or manuals.
+   - When something breaks, fix the tool instead of working around it with rules or silent fallbacks.
+   - Keep configuration minimal; avoid turning decisions an agent can make into config switches.
+   - Keep the browser-automation vocabulary (`click`, `fill`, `press`, selectors) instead of inventing new names.
+   - Manuals state facts and consequences, not dated trial notes.
 2. **One change, one thing.** Small pull requests get read sooner.
 3. **Tests run offline.** `npm test` must pass with no network, no keys and no real accounts. Test
    what the agent or a person would see, not how the code is laid out inside.
