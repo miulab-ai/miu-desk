@@ -38,7 +38,7 @@ Notes · window 4120 "Notes" · 1100×720
 
 ## What it is not
 
-It does the Mac and nothing else. A browser built for agents and a phone's own SDK
+It does the Mac and nothing else. A browser built for agents ([ego lite](https://lite.ego.app)) and a phone's own SDK
 ([Miu Bridge](https://github.com/miulab-ai/miu-bridge)) each already have a script interface made
 for agents, so each device keeps its own tool. What they share is the hand-off link, because a
 browser window is a window of the Mac like any other.
@@ -210,6 +210,12 @@ npm test
 ```
 
 Against a pretend helper and a pretend broker: no grants needed, no real app touched.
+
+## Credits
+
+Miu Desk's design — the `skill` + `nodejs` script interface, Playwright-shaped window API, and
+human–agent hand-off flow — is directly inspired by **[ego lite](https://lite.ego.app)**
+([github.com/citrolabs/ego-lite](https://github.com/citrolabs/ego-lite)).
 
 ## Contributing
 
