@@ -45,7 +45,7 @@ const desk = await serve(join(HOME, "run", "desk.sock"), (req) => {
   mac.requests.push(req);
   if (req.cmd === "status") return { ok: true, pid: 1, display: "1920×1080 points", accessibility: true, screenRecording: true };
   if (req.cmd === "open") return /missing/i.test(req.app) ? { ok: false, error: `${req.app} is not running` }
-    : /terminal/i.test(req.app) && !req.owner ? { ok: false, error: "Terminal is off limits: the owner has not opened it to agents" }
+    : /terminal/i.test(req.app) && !req.owner ? { ok: false, code: "off_limits", error: "Terminal is off limits: the owner has not opened it to agents" }
     : { ok: true, name: "Notes", bundle: "com.apple.Notes", pid: 9, launched: false, windows: [{ id: 7, title: "Notes", w: 800, h: 600 }] };
   if (req.cmd === "state" && req.shot) fs.writeFileSync(req.shot, "jpeg-bytes");
   if (req.cmd === "state") return req.window === 0
@@ -56,7 +56,7 @@ const desk = await serve(join(HOME, "run", "desk.sock"), (req) => {
     return { ok: true, how: req.index !== undefined ? "accessibility press" : "pointer click, window brought to the front" };
   }
   if (req.cmd === "type") {
-    if (req.index === 6) return { ok: false, error: "It is a password field. Passwords are the owner's to type: hand this step to the owner." };
+    if (req.index === 6) return { ok: false, code: "password", error: "It is a password field. Passwords are the owner's to type: hand this step to the owner." };
     mac.title += req.text;
     return { ok: true, how: "key events, window brought to the front" };
   }
@@ -125,10 +125,10 @@ ok("screenshot saves where asked and returns the path", r.out.includes(join(HOME
 mac.blank = false;
 
 r = await script(`const win = await app("Notes")\nawait win.type("@6", "hunter2")\nconsole.log("not reached")`);
-ok("typing into a password field is refused and stops the script", r.code === 1 && r.out.includes("password field") && !r.out.includes("not reached"), r.out);
+ok("typing into a password field is refused with DESK_PASSWORD_FIELD and stops the script", r.code === 1 && r.out.includes("DESK_PASSWORD_FIELD") && r.out.includes("password field") && !r.out.includes("not reached"), r.out);
 
 r = await script(`await app("Terminal")`);
-ok("a closed app is refused", r.code === 1 && r.out.includes("off limits"), r.out);
+ok("a closed app is refused with DESK_OFF_LIMITS", r.code === 1 && r.out.includes("DESK_OFF_LIMITS") && r.out.includes("off limits"), r.out);
 
 mac.requests.length = 0;
 r = await script(`console.log(JSON.stringify(await handOff("Terminal", "run the sudo command")))`);

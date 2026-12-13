@@ -35,7 +35,11 @@ let maxFrameWidth = 1600.0
 let maxElements = 600
 let maxTreeChars = 60_000
 
-struct Fail: Error { let message: String }
+struct Fail: Error {
+    let message: String
+    let code: String?
+    init(message: String, code: String? = nil) { self.message = message; self.code = code }
+}
 
 // MARK: - small helpers
 
@@ -221,16 +225,17 @@ func tree(_ w: Win) throws -> String {
         let rect = axFrame(e)
         if let rect, depth > 0, !rect.intersects(w.bounds) || rect.width < 1 || rect.height < 1 { return }
         let title = axString(e, "AXTitle"), desc = axString(e, "AXDescription")
-        var value = role == "AXSecureTextField" ? (axString(e, "AXValue").isEmpty ? "" : "••••") : axString(e, "AXValue")
+        let secure = isSecure(e)
+        var value = secure ? (axString(e, "AXValue").isEmpty ? "" : "••••") : axString(e, "AXValue")
         if role == "AXStaticText", value == title { value = "" }
         let actions = axActions(e)
-        let shown = depth == 0 || alwaysShown.contains(role) || !title.isEmpty || !desc.isEmpty || !value.isEmpty || !mainActions.isDisjoint(with: actions)
+        let shown = depth == 0 || secure || alwaysShown.contains(role) || !title.isEmpty || !desc.isEmpty || !value.isEmpty || !mainActions.isDisjoint(with: actions)
         var next = depth
         if shown {
             let key = AXKey(el: e)
             var id = old?.ids[key] ?? 0
             if id == 0 || snap.elements[id] != nil { id = snap.next; snap.next += 1 }
-            let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+            let shortRole = secure ? "SecureTextField" : (role.hasPrefix("AX") ? String(role.dropFirst(2)) : role)
             var node: [String: Any] = ["id": id, "depth": min(depth, 20), "role": shortRole]
             if !title.isEmpty { node["title"] = clip(title, 80) }
             if !desc.isEmpty, desc != title { node["desc"] = clip(desc, 60) }
@@ -302,8 +307,8 @@ func guardApp(_ pid: pid_t) throws {
     guard pid != 0, let app = NSRunningApplication(processIdentifier: pid) else { return }
     let id = (app.bundleIdentifier ?? "").lowercased(), name = app.localizedName ?? "this app"
     let p = policy()
-    if p.deny.contains(id) { throw Fail(message: "\(name) is off limits: the owner has not opened it to agents (terminals, password stores and system settings are closed by default). The owner can do a step in it themselves: handOff(app, reason) gives them the window.") }
-    if !p.allow.isEmpty, !p.allow.contains(id) { throw Fail(message: "\(name) (\(id)) is not on the owner's list of apps agents may operate (desk.allow in config.json). Ask the owner.") }
+    if p.deny.contains(id) { throw Fail(message: "\(name) is off limits: the owner has not opened it to agents (terminals, password stores and system settings are closed by default). The owner can do a step in it themselves: handOff(app, reason) gives them the window.", code: "off_limits") }
+    if !p.allow.isEmpty, !p.allow.contains(id) { throw Fail(message: "\(name) (\(id)) is not on the owner's list of apps agents may operate (desk.allow in config.json). Ask the owner.", code: "off_limits") }
 }
 
 // For the whole display (window 0) there is no one app: go by what would receive the input.
@@ -325,7 +330,7 @@ func guardFocus(_ w: Win) throws {
     if ownerInput { return }   // a password is the owner's to type
     let pid = w.id != 0 ? w.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     guard pid != 0, let f = attr(axApp(pid), "AXFocusedUIElement") else { return }
-    if CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement) { throw Fail(message: handOff) }
+    if CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement) { throw Fail(message: handOff, code: "password") }
 }
 
 // MARK: - input events
@@ -610,7 +615,7 @@ func setValue(_ req: [String: Any]) throws -> [String: Any] {
     let w = try findWindow((req["window"] as? Int) ?? 0)
     try guardTarget(w)
     let el = try element(req, w)
-    if isSecure(el) { throw Fail(message: handOff) }
+    if isSecure(el) { throw Fail(message: handOff, code: "password") }
     guard let value = req["value"] as? String else { throw Fail(message: "set needs value") }
     let r = AXUIElementSetAttributeValue(el, "AXValue" as CFString, value as CFString)
     guard r == .success else { throw Fail(message: "this element does not accept a value (\(r.rawValue)); click it and use type instead") }
@@ -622,7 +627,7 @@ func typeText(_ req: [String: Any]) throws -> [String: Any] {
     let w = try findWindow((req["window"] as? Int) ?? 0)
     guard let text = req["text"] as? String else { throw Fail(message: "type needs text") }
     try guardTarget(w)
-    if req["index"] != nil, isSecure(try element(req, w)) { throw Fail(message: handOff) }
+    if req["index"] != nil, isSecure(try element(req, w)) { throw Fail(message: handOff, code: "password") }
     let how = aim(w, req)
     if req["index"] != nil {
         let el = try element(req, w)
@@ -822,7 +827,9 @@ func handle(_ req: [String: Any]) -> [String: Any] {
         default: return ["ok": false, "error": "unknown cmd (status, apps, open, state, click, set, type, key, scroll, drag, action, menu, launch, activate, record)"]
         }
     } catch let f as Fail {
-        return ["ok": false, "error": f.message]
+        var r: [String: Any] = ["ok": false, "error": f.message]
+        if let code = f.code { r["code"] = code }
+        return r
     } catch {
         return ["ok": false, "error": "\(error)"]
     }

@@ -150,5 +150,6 @@ after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [fil
 A failed call throws a `DeskError`; an uncaught one ends the script and prints `CODE: message`.
 The message says what the situation is and what can be done. Codes: `DESK_NOT_FOUND`,
 `DESK_AMBIGUOUS`, `DESK_NOT_ACTIONABLE`, `DESK_WAIT_TIMEOUT`, `DESK_NO_WINDOW`, `DESK_NO_TREE`,
-`DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_OWNER_BUSY`, `DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
-`DESK_NOT_RUNNING`, `DESK_FAILED` (anything the helper itself refused, in its words).
+`DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_OWNER_BUSY`, `DESK_OFF_LIMITS`, `DESK_PASSWORD_FIELD`,
+`DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
+`DESK_NOT_RUNNING`, `DESK_FAILED` (anything else the helper itself refused, in its words).

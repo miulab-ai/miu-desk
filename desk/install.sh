@@ -28,12 +28,14 @@ if [ ! -f "$KC" ]; then
   /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7300 -config "$T/c.cnf" -keyout "$T/k.pem" -out "$T/c.pem" 2>/dev/null
   /usr/bin/openssl pkcs12 -export -inkey "$T/k.pem" -in "$T/c.pem" -out "$T/id.p12" -passout "pass:$PW" -name "$CN"
   security create-keychain -p "$PW" "$KC"
+  chmod 600 "$KC"
   security set-keychain-settings "$KC"                      # no auto-lock
   security unlock-keychain -p "$PW" "$KC"
   security import "$T/id.p12" -k "$KC" -P "$PW" -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple: -s -k "$PW" "$KC" >/dev/null
   rm -rf "$T"
 fi
+chmod 600 "$KC"
 security unlock-keychain -p "$(cat "$PWFILE")" "$KC"
 # codesign only finds identities in keychains on the user's search list.
 CURRENT="$(security list-keychains -d user | tr -d '"' | xargs)"

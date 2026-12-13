@@ -65,8 +65,9 @@ Needs Node 22 or later. The Mac backend needs macOS and the Xcode command line t
 
 ```bash
 git clone https://github.com/miulab-ai/miu-desk && cd miu-desk
+npm install                                          # optional: installs node-datachannel for direct WebRTC video
 ln -s "$PWD/bin/miu-desk" /usr/local/bin/miu-desk   # or anywhere on PATH
-desk/install.sh                                      # builds and starts the helper
+desk/install.sh                                      # builds, signs and starts the helper
 ```
 
 Then, once, in **System Settings > Privacy & Security**, turn **MiuDesk** on under **Accessibility**
@@ -158,17 +159,18 @@ sleep when the link is opened, `MIU_DESK_STREAM_WAKE` (a shell command) is run t
 - A link is for one window and lives until the agent takes the window back (at most 12 hours).
   Handing off the same window again gives the same link. It can be opened again and again, and
   on several devices at once (up to 8); each sees the same screen and can operate it.
-- There is no "done" button. The task is told facts instead: the page was opened, the owner
-  operated it and then left it alone for 20 seconds, the page was closed, another device
-  opened it. While the owner operates, input from the agent is refused until those 20 seconds
-  have passed, so the two never fight over the screen.
+- Control switches continuously on the page with the bottom-dock toggle (**"交给助理" ↔ "接管"**)
+  without closing the link, and syncs across all open devices. While the owner holds control, agent
+  actions are refused with `DESK_OWNER_BUSY` (reading the screen still works). If the owner operates
+  and then stays inactive for 2 minutes, control returns to the agent automatically while keeping
+  the page open; closing the page (`pagehide`, 5 s grace for reload; 2 min for unannounced mobile
+  backgrounding) also falls back to returning control.
 - Sound is off on the page until the owner turns it on.
 - What the owner types goes to the window as key events and is not logged or returned to the
   agent. A password field does not refuse the owner.
-- `handoff.event` in config.json is a shell command run on each of those facts, with the holder
-  (the task that handed off) in `MIU_DESK_HOLDER`, the fact in `MIU_DESK_EVENT` (`opened`,
-  `operating`, `idle`, `closed`, `viewers`) and a sentence for the task in `MIU_DESK_TEXT`: the
-  way to tell whatever is waiting for the owner, instead of the owner having to say so.
+- `handoff.event` in config.json is a shell command run on each state change, with the holder (the
+  task that handed off) in `MIU_DESK_HOLDER`, the event in `MIU_DESK_EVENT` (`opened`, `operating`,
+  `return`, `takeover`, `idle`, `closed`, `viewers`) and a sentence for the task in `MIU_DESK_TEXT`.
 - Whoever has the whole link can operate that window until it ends. There is no second check yet.
 - On the page a mouse works as it does on the Mac (press, move, release, wheel), and typing goes
   through the browser's own text input, so input methods and paste work. On a touch screen a tap
