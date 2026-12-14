@@ -124,7 +124,8 @@ window to the owner without the script seeing or operating it; `await takeBack()
 `await handOffScreen(reason, { front? })` (`miu-desk handoff --screen [--front <app>|--front-last] [reason]`)
 gives the owner the whole main display: every app on it, pop-up windows, the Dock, the menu bar, and
 system dialogs. `front` (an app name, or `true` / `--front-last` for the last window) brings that
-window to the front first when it is open. Their input goes wherever they put it. Single-window
+window to the front first when it is open; if bringing it to the front fails, the whole-screen link
+is still returned with `frontError` explaining why. Their input goes wherever they put it. Single-window
 `handOff()` shows only that app's window rectangle, so system dialogs and other apps do not appear in it.
 
 ## Recording

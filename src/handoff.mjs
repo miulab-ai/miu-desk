@@ -194,7 +194,7 @@ async function host(path) {
       actedInTurn = false;
       save({ control: "agent" });
       broadcastStatus();
-      tell("idle", `主人在交接页面上操作过,已经 ${Math.round(IDLE_MS / 1000)} 秒没有再操作,控制权已自动交回。看一下屏幕,判断他要做的做完没有。`);
+      tell("idle", `主人在交接页面上操作过,已经 ${Math.round(IDLE_MS / 1000)} 秒没有再操作,控制权已自动交回给助理。`);
     }, IDLE_MS);
   };
   const setControl = (who, { notify = true } = {}) => {
@@ -205,8 +205,8 @@ async function host(path) {
     save({ control });
     broadcastStatus();
     if (!notify) return;
-    if (who === "agent") tell("return", "主人在交接页面上点了「交给助理」,把控制权交回来了。看一下屏幕,继续处理。");
-    else tell("takeover", "主人在交接页面上点了「接管」,正在自己操作屏幕。先停手等主人把控制权交回来再继续。");
+    if (who === "agent") tell("return", "主人在交接页面上点了「交给助理」,控制权已交回给助理。");
+    else tell("takeover", "主人在交接页面上点了「接管」,当前由主人控制屏幕(期间屏幕写入操作会被拒并返回 DESK_OWNER_BUSY,读屏仍可用)。");
   };
   const ownerActs = () => {
     actedInTurn = true;
@@ -235,7 +235,7 @@ async function host(path) {
         control = "agent";
         actedInTurn = false;
         save({ control: "agent" });
-        tell("closed", operated ? "主人关掉了交接页面(他操作过)。看一下屏幕,判断他要做的做完没有。" : "主人打开过交接页面,没有操作就关掉了。");
+        tell("closed", operated ? "主人关掉了交接页面(期间操作过),控制权已自动交回给助理。" : "主人打开过交接页面,未操作即关闭,控制权已自动交回给助理。");
       }, explicitBye ? BYE_MS : GONE_MS);
     }
   };

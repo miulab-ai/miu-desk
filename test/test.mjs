@@ -164,7 +164,7 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   const wait = async (cond, ms = 6000) => { for (let i = 0; i < ms / 50 && !(await cond()); i++) await new Promise((f) => setTimeout(f, 50)); return Boolean(await cond()); };
   await wait(() => fetch(`http://127.0.0.1:${port}/`).then(() => true, () => false), 5000);
   const told = join(HOME, "events");
-  const relayEnv = { MIU_DESK_RELAY: `http://127.0.0.1:${port}`, MIU_DESK_RELAY_LINK: "https://relay.test", MIU_DESK_HANDOFF_EVENT: `printf '%s %s\\n' "$MIU_DESK_HOLDER" "$MIU_DESK_EVENT" >> "${told}"`, MIU_DESK_BYE_MS: "150", MIU_DESK_GONE_MS: "1500" };
+  const relayEnv = { MIU_DESK_RELAY: `http://127.0.0.1:${port}`, MIU_DESK_RELAY_LINK: "https://relay.test", MIU_DESK_HANDOFF_EVENT: `printf '%s %s %s\\n' "$MIU_DESK_HOLDER" "$MIU_DESK_EVENT" "$MIU_DESK_TEXT" >> "${told}"`, MIU_DESK_BYE_MS: "150", MIU_DESK_GONE_MS: "1500" };
   r = await cli(["handoff", "Notes", "sign", "in"], "", relayEnv);
   const link = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/);
   ok("with a relay configured, a hand-off returns a link for the owner", r.code === 0 && !!link && r.out.includes('"again": false') && mac.requests.some((x) => x.cmd === "activate" && x.window === 7), r.out);
@@ -212,7 +212,7 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   r = await script(`const win = await app("Notes")\nconsole.log(await win.snapshot())`);
   ok("reading the screen still works while the owner holds control", r.code === 0 && r.out.includes("Notes · window 7"), r.out);
   browser.send({ t: "control", who: "agent" });
-  ok("handing control back to the agent emits return, syncs both browsers to agent, and keeps the link open", await wait(() => events().includes("t-test return") && browser.status?.control === "agent" && second.status?.control === "agent") && browser.closed === null && second.closed === null, `${events()} | ${JSON.stringify(browser.status)}`);
+  ok("handing control back to the agent emits return, syncs both browsers to agent, and keeps the link open", await wait(() => events().includes("t-test return") && browser.status?.control === "agent" && second.status?.control === "agent") && browser.closed === null && second.closed === null && !events().includes("看一下屏幕") && !events().includes("继续处理"), `${events()} | ${JSON.stringify(browser.status)}`);
   mac.requests.length = 0;
   second.send({ t: "click", x: 10, y: 10 });
   await new Promise((f) => setTimeout(f, 150));
@@ -220,7 +220,7 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   r = await script(`const win = await app("Notes")\nawait win.click("@2")`);
   ok("once control is returned to the agent, agent actions work again", r.code === 0, r.out);
   second.send({ t: "control", who: "owner" });
-  ok("taking control back emits takeover and syncs both browsers to owner", await wait(() => events().includes("t-test takeover") && browser.status?.control === "owner" && second.status?.control === "owner"), `${events()} | ${JSON.stringify(second.status)}`);
+  ok("taking control back emits takeover and syncs both browsers to owner", await wait(() => events().includes("t-test takeover") && browser.status?.control === "owner" && second.status?.control === "owner") && events().includes("DESK_OWNER_BUSY") && !events().includes("先停手"), `${events()} | ${JSON.stringify(second.status)}`);
   r = await script(`const win = await app("Notes")\nawait win.click("@2")`);
   ok("taking control back blocks agent actions again", r.code === 1 && r.out.includes("DESK_OWNER_BUSY"), r.out);
   // Hand back again, then re-hand-off from the agent side: control flips back to owner via SIGUSR1 without closing the page.
@@ -317,7 +317,11 @@ ok("finish releases the screen and forgets the snapshots", r.code === 0 && broke
   sBrowser.ws?.close();
   mac.requests.length = 0;
   r = await cli(["handoff", "--screen", "--front", "Missing", "still", "works"], "", relayEnv);
-  ok("handoff --screen --front still returns the same whole-screen link if the app is not open", r.code === 0 && r.out.includes('"again": true') && !mac.requests.some((x) => x.cmd === "activate"), r.out);
+  ok("handoff --screen --front still returns the same whole-screen link if the app is not open, and reports frontError", r.code === 0 && r.out.includes('"again": true') && r.out.includes('"frontError": "Missing is not running"') && !mac.requests.some((x) => x.cmd === "activate"), r.out);
+  await cli(["takeback"], "", relayEnv);
+  await script(`await finish()`);
+  r = await cli(["handoff", "--screen", "--front-last", "no", "last"], "", relayEnv);
+  ok("handoff --screen --front-last reports frontError when no previous window is recorded", r.code === 0 && r.out.includes('"frontError": "no previous window recorded for this holder"'), r.out);
   await cli(["takeback"], "", relayEnv);
   mac.requests.length = 0;
   await script(`await app("Notes")`);
