@@ -539,6 +539,11 @@ async function host(path) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2]) {
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url); }
+  catch { return process.argv[1] === fileURLToPath(import.meta.url); }
+})();
+if (isMain && process.argv[2]) {
   host(process.argv[2]).catch(() => process.exit(1));
 }
