@@ -21,11 +21,12 @@ export const readJson = (path, fallback) => { try { return JSON.parse(fs.readFil
 export function rpc(path, req, timeoutMs = 60_000) {
   return new Promise((resolve) => {
     const c = net.createConnection(path);
-    let buf = "", connected = false;
+    const chunks = [];
+    let connected = false;
     c.setTimeout(timeoutMs, () => { c.destroy(); resolve({ ok: false, error: `no answer within ${timeoutMs / 1000} s`, code: "timeout" }); });
     c.on("connect", () => { connected = true; c.write(JSON.stringify(req) + "\n"); });
-    c.on("data", (d) => (buf += d));
-    c.on("end", () => { try { resolve(JSON.parse(buf)); } catch { resolve({ ok: false, error: "unreadable reply", code: "failed" }); } });
+    c.on("data", (d) => chunks.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
+    c.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { resolve({ ok: false, error: "unreadable reply", code: "failed" }); } });
     c.on("error", () => resolve(connected ? { ok: false, error: "connection lost", code: "failed" } : null));
   });
 }
@@ -34,7 +35,19 @@ export function rpc(path, req, timeoutMs = 60_000) {
 // or the Mac's ("cmd+s", "return", "down"), as the helper takes them.
 const KEYS = { meta: "cmd", command: "cmd", controlormeta: "cmd", control: "ctrl", option: "alt", opt: "alt", enter: "return", esc: "escape", backspace: "delete", delete: "forwarddelete", arrowup: "up", arrowdown: "down", arrowleft: "left", arrowright: "right", " ": "space" };
 export const chord = (combo) => {
-  const parts = String(combo).split("+").map((k) => k.trim()).filter(Boolean);
+  const raw = String(combo);
+  if (raw === " ") return "space";
+  const s = raw.trim();
+  if (!s) return "";
+  let parts;
+  if (s === "+") parts = ["+"];
+  else if (s.endsWith("+")) {
+    const head = s.slice(0, -1).trimEnd();
+    if (head.endsWith("+")) parts = [...head.slice(0, -1).split("+").map((k) => k.trim()).filter(Boolean), "+"];
+    else parts = head.split("+").map((k) => k.trim()).filter(Boolean);
+  } else {
+    parts = s.split("+").map((k) => k.trim()).filter(Boolean);
+  }
   const mac = parts.every((k) => k === k.toLowerCase());   // "cmd+delete" is the Mac's own spelling: delete is backspace there
   return parts.map((k) => { const l = k.toLowerCase(); return mac && l === "delete" ? "delete" : KEYS[l] || l; }).join("+");
 };

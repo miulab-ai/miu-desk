@@ -33,8 +33,9 @@ its own: only what is listed here exists.
   `name` is a name (`"Notes"`), a bundle id or a path. Without `window` it is the app's front
   window; `window` is an id from `win.windows()` or part of a title.
 - `await apps()` returns the running apps and their windows as text.
-- When a window closes (a dialog that was answered), its `win` moves to the app's front window and
-  the next receipt or snapshot has a notice that says so.
+- When a window closes (a dialog that was answered), reading (`snapshot()`, `info()`, `screenshot()`)
+  moves `win` to the app's front window with a notice, while actions (`click()`, `fill()`, etc.)
+  refuse with `DESK_WINDOW_CLOSED` so stale refs or coordinates are never sent to another window.
 - `await finish()` releases the screen for other tasks. One task at a time acts on the screen;
   while another holds it, actions fail with `DESK_BUSY` and say who holds it.
 
@@ -154,7 +155,7 @@ after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [fil
 
 A failed call throws a `DeskError`; an uncaught one ends the script and prints `CODE: message`.
 The message says what the situation is and what can be done. Codes: `DESK_NOT_FOUND`,
-`DESK_AMBIGUOUS`, `DESK_NOT_ACTIONABLE`, `DESK_WAIT_TIMEOUT`, `DESK_NO_WINDOW`, `DESK_NO_TREE`,
+`DESK_AMBIGUOUS`, `DESK_NOT_ACTIONABLE`, `DESK_WAIT_TIMEOUT`, `DESK_NO_WINDOW`, `DESK_WINDOW_CLOSED`, `DESK_NO_TREE`,
 `DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_OWNER_BUSY`, `DESK_OFF_LIMITS`, `DESK_PASSWORD_FIELD`,
 `DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
 `DESK_NOT_RUNNING`, `DESK_FAILED` (anything else the helper itself refused, in its words).

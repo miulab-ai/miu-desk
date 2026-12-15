@@ -26,12 +26,16 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 
-const PORT = Number(process.env.PORT ?? 8791);
+const rawPort = process.env.PORT;
+const PORT = rawPort === undefined || rawPort === "" ? 8791 : Number(rawPort);
 const BIND = process.env.BIND ?? "127.0.0.1";
 const PAGE = fs.readFileSync(new URL("./page.html", import.meta.url));
 const ID = /^[A-Za-z0-9_-]{20,64}$/;
-const MAX_FRAME = 3 << 20, MAX_EVENT = 64 << 10;
-const HOST_GONE_MS = 5 * 60_000, LIFE_MS = 24 * 60 * 60_000, MAX_GUESTS = 8, BEHIND = 4 << 20;
+const SAFE_HOST = /^[A-Za-z0-9.:[\]-]+$/;
+const MAX_FRAME = 3 << 20, MAX_EVENT = 64 << 10, MAX_PARTS = 256;
+const HOST_GONE_MS = 5 * 60_000, LIFE_MS = 24 * 60 * 60_000, MAX_GUESTS = 8, MAX_SESSIONS = 1024;
+const HOST_AUTH_MS = Number(process.env.HOST_AUTH_MS) || 10_000;
+const BEHIND = 4 << 20, MAX_BACKLOG = 16 << 20;
 
 const sessions = new Map();
 const sha = (s) => crypto.createHash("sha256").update(String(s)).digest("hex");
@@ -44,57 +48,92 @@ const head = (op, len) => {
 };
 
 /** Answers the upgrade and returns { send, ping, close, socket }. A text message arrives as a string, a binary one as a Buffer. */
-function accept(req, socket, max, onMessage, onClose) {
+function accept(req, socket, headBuf, max, onMessage, onClose) {
   const key = req.headers["sec-websocket-key"];
   if (!key || String(req.headers.upgrade).toLowerCase() !== "websocket") { socket.destroy(); return null; }
   const answer = crypto.createHash("sha1").update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-  socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${answer}\r\n\r\n`);
+  try {
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${answer}\r\n\r\n`);
+  } catch { try { socket.destroy(); } catch {} return null; }
   socket.setNoDelay(true);
-  let buf = Buffer.alloc(0), parts = [], kind = 0, size = 0, closed = false;
+  const maxBuf = max * 2 + 65536;
+  let buf = headBuf && headBuf.length ? Buffer.from(headBuf) : Buffer.alloc(0);
+  let parts = [], kind = 0, size = 0, closed = false;
   const gone = () => { if (!closed) { closed = true; onClose(); } };
   const conn = {
     socket,
-    send(data) { if (closed) return; const p = Buffer.isBuffer(data) ? data : Buffer.from(data); socket.write(head(Buffer.isBuffer(data) ? 2 : 1, p.length)); socket.write(p); },
-    ping() { if (!closed) socket.write(head(9, 0)); },
+    send(data) {
+      if (closed || socket.destroyed) return;
+      if (socket.writableLength > MAX_BACKLOG) return conn.close(1008);
+      const p = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      try {
+        socket.write(head(Buffer.isBuffer(data) ? 2 : 1, p.length));
+        socket.write(p);
+      } catch { conn.close(1011); }
+    },
+    ping() {
+      if (closed || socket.destroyed) return;
+      if (socket.writableLength > MAX_BACKLOG) return conn.close(1008);
+      try { socket.write(head(9, 0)); } catch { conn.close(1011); }
+    },
     close(code = 1000) {
       if (closed) return;
       const b = Buffer.alloc(2); b.writeUInt16BE(code);
-      try { socket.end(Buffer.concat([head(8, 2), b])); } catch {}
+      try { if (!socket.destroyed) socket.end(Buffer.concat([head(8, 2), b])); } catch {}
+      setTimeout(() => { try { if (!socket.destroyed) socket.destroy(); } catch {} }, 1000).unref();
       gone();
     },
+  };
+  const drain = () => {
+    for (;;) {
+      if (closed || buf.length < 2) break;
+      const fin = buf[0] & 0x80, op = buf[0] & 0x0f, masked = buf[1] & 0x80;
+      let len = buf[1] & 0x7f, at = 2;
+      if (len === 126) { if (buf.length < 4) break; len = buf.readUInt16BE(2); at = 4; }
+      else if (len === 127) { if (buf.length < 10) break; const big = buf.readBigUInt64BE(2); if (big > BigInt(max)) return conn.close(1009); len = Number(big); at = 10; }
+      if (!masked) return conn.close(1002);
+      if (len > max) return conn.close(1009);
+      if (buf.length < at + 4 + len) break;
+      const mask = buf.subarray(at, at + 4), payload = Buffer.from(buf.subarray(at + 4, at + 4 + len));
+      for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
+      buf = buf.subarray(at + 4 + len);
+      if (op === 8) return conn.close(1000);
+      if (op === 9) {
+        if (!closed && !socket.destroyed) {
+          try { socket.write(Buffer.concat([head(10, payload.length), payload])); } catch { return conn.close(1011); }
+        }
+        continue;
+      }
+      if (op === 10) continue;
+      if (op === 1 || op === 2) { parts = [payload]; kind = op; size = len; }
+      else if (op === 0 && kind) {
+        parts.push(payload);
+        size += len;
+        if (parts.length > MAX_PARTS || size > max) return conn.close(1009);
+      } else return conn.close(1002);
+      if (fin) {
+        const whole = parts.length === 1 ? parts[0] : Buffer.concat(parts);
+        const text = kind === 1;
+        parts = []; kind = 0; size = 0;
+        try { onMessage(text ? whole.toString() : whole); } catch {}
+        if (closed) return;
+      }
+    }
+    if (!buf.length) buf = Buffer.alloc(0);
+    else if (buf.buffer.byteLength > buf.length * 4) buf = Buffer.from(buf);
   };
   socket.on("error", gone);
   socket.on("close", gone);
   socket.on("data", (d) => {
     if (closed) return;
+    if (buf.length + d.length > maxBuf) return conn.close(1009);
     buf = buf.length ? Buffer.concat([buf, d]) : d;
-    for (;;) {
-      if (buf.length < 2) return;
-      const fin = buf[0] & 0x80, op = buf[0] & 0x0f, masked = buf[1] & 0x80;
-      let len = buf[1] & 0x7f, at = 2;
-      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); at = 4; }
-      else if (len === 127) { if (buf.length < 10) return; const big = buf.readBigUInt64BE(2); if (big > BigInt(max)) return conn.close(1009); len = Number(big); at = 10; }
-      if (!masked) return conn.close(1002);
-      if (len > max) return conn.close(1009);
-      if (buf.length < at + 4 + len) return;
-      const mask = buf.subarray(at, at + 4), payload = Buffer.from(buf.subarray(at + 4, at + 4 + len));
-      for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
-      buf = buf.subarray(at + 4 + len);
-      if (op === 8) return conn.close(1000);
-      if (op === 9) { socket.write(Buffer.concat([head(10, payload.length), payload])); continue; }
-      if (op === 10) continue;
-      if (op === 1 || op === 2) { parts = [payload]; kind = op; size = len; }
-      else if (op === 0 && kind) { parts.push(payload); size += len; if (size > max) return conn.close(1009); }
-      else return conn.close(1002);
-      if (fin) {
-        const whole = parts.length === 1 ? parts[0] : Buffer.concat(parts);
-        const text = kind === 1;
-        parts = []; kind = 0;
-        try { onMessage(text ? whole.toString() : whole); } catch {}
-        if (closed) return;
-      }
-    }
+    drain();
   });
+  if (buf.length) {
+    if (buf.length > maxBuf) { conn.close(1009); return conn; }
+    queueMicrotask(() => { if (!closed && buf.length) drain(); });
+  }
   return conn;
 }
 
@@ -118,36 +157,51 @@ setInterval(() => {
 }, 20_000).unref();
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, "http://x");
+  let url;
+  try { url = new URL(req.url || "", "http://x"); }
+  catch { res.writeHead(400, { "content-length": 11 }); return res.end("bad request"); }
   const m = url.pathname.match(/^\/h\/([^/]+)$/);
   if (!m || !ID.test(m[1]) || req.method !== "GET") { res.writeHead(404, { "content-length": 9 }); return res.end("not found"); }
-  const at = req.headers.host || "";
+  const at = typeof req.headers.host === "string" && SAFE_HOST.test(req.headers.host) ? req.headers.host : "";
+  const connectSrc = at ? `'self' ws://${at} wss://${at}` : "'self' ws: wss:";
   res.writeHead(200, {
     "content-type": "text/html; charset=utf-8", "content-length": PAGE.length, "cache-control": "no-store",
     "referrer-policy": "no-referrer", "x-frame-options": "DENY",
-    "content-security-policy": `default-src 'self' 'unsafe-inline' blob:; img-src blob:; connect-src 'self' ws://${at} wss://${at}`,
+    "content-security-policy": `default-src 'self' 'unsafe-inline' blob:; img-src blob:; connect-src ${connectSrc}`,
   });
   res.end(PAGE);
 });
 
-server.on("upgrade", (req, socket) => {
-  const url = new URL(req.url, "http://x");
+server.on("upgrade", (req, socket, headBuf) => {
+  let url;
+  try { url = new URL(req.url || "", "http://x"); }
+  catch {
+    try { socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n"); } catch {}
+    setTimeout(() => { try { socket.destroy(); } catch {} }, 500).unref();
+    return;
+  }
   const m = url.pathname.match(/^\/h\/([^/]+)\/(host|guest)$/);
   if (!m || !ID.test(m[1])) return socket.destroy();
   const [, id, side] = m;
 
   if (side === "host") {
     let s = null;
-    const conn = accept(req, socket, MAX_FRAME, (msg) => {
+    let authTimer = null;
+    const conn = accept(req, socket, headBuf, MAX_FRAME, (msg) => {
       if (!s) {
         // The first message opens the session and fixes its key, or rejoins it after a dropped connection.
         let hostKey;
         try { hostKey = JSON.parse(msg).hostKey; } catch {}
         if (typeof hostKey !== "string" || hostKey.length < 20) return conn.close(4403);
         let found = sessions.get(id);
-        if (!found) { found = { hostKey: sha(hostKey), host: null, hostGone: 0, guests: new Map(), next: 1, created: Date.now(), ended: false }; sessions.set(id, found); }
+        if (!found) {
+          if (sessions.size >= MAX_SESSIONS) return conn.close(4429);
+          found = { hostKey: sha(hostKey), host: null, hostGone: 0, guests: new Map(), next: 1, created: Date.now(), ended: false };
+          sessions.set(id, found);
+        }
         if (sha(hostKey) !== found.hostKey) return conn.close(4403);
         if (found.ended) return conn.close(4410);
+        clearTimeout(authTimer); authTimer = null;
         s = found;
         const old = s.host;
         s.host = conn;
@@ -162,13 +216,19 @@ server.on("upgrade", (req, socket) => {
         if (droppable && g.socket.writableLength > BEHIND) continue;   // that browser is behind: it will ask for a key frame
         g.send(body);
       }
-    }, () => { if (s && s.host === conn) { s.host = null; s.hostGone = Date.now(); } });
+    }, () => {
+      clearTimeout(authTimer); authTimer = null;
+      if (s && s.host === conn) { s.host = null; s.hostGone = Date.now(); }
+    });
+    if (!conn) return;
+    authTimer = setTimeout(() => { if (!s) conn.close(4403); }, HOST_AUTH_MS);
+    authTimer.unref();
     return;
   }
 
   const s = sessions.get(id);
   let n = 0;
-  const conn = accept(req, socket, MAX_EVENT, (msg) => {
+  const conn = accept(req, socket, headBuf, MAX_EVENT, (msg) => {
     if (!Buffer.isBuffer(msg) || !s || s.ended || !n) return;
     const lead = Buffer.alloc(4); lead.writeUInt32BE(n);
     s.host?.send(Buffer.concat([lead, msg]));
@@ -186,4 +246,8 @@ server.on("upgrade", (req, socket) => {
 
 function guestList(s) { return JSON.stringify({ guests: [...s.guests.keys()] }); }
 
-server.listen(PORT, BIND, () => console.log(`hand-off relay on http://${BIND}:${PORT}`));
+server.listen(PORT, BIND, () => {
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : PORT;
+  console.log(`hand-off relay on http://${BIND}:${port}`);
+});

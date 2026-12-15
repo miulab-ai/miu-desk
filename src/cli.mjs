@@ -1,6 +1,6 @@
 // `miu-desk`: the command an agent runs from its shell.
 import fs from "node:fs";
-import { named } from "./base.mjs";
+import { NAME, named } from "./base.mjs";
 import { HOME, apps, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording } from "./desk.mjs";
 
 const USAGE = `miu-desk <command>
@@ -29,29 +29,66 @@ const USAGE = `miu-desk <command>
 
 home: ${HOME}  (MIU_DESK_HOME)`;
 
-const argv = process.argv.slice(2);
-const flag = (...names) => { for (const n of names) { const i = argv.indexOf(n); if (i >= 0) { const v = argv[i + 1]; argv.splice(i, 2); return v; } } return undefined; };
-const timeout = flag("--timeout");
-const fps = flag("--fps"), minutes = flag("--minutes");
-const noAudio = argv.includes("--no-audio") ? (argv.splice(argv.indexOf("--no-audio"), 1), true) : false;
-const front = flag("--front");
-const frontLast = argv.includes("--front-last") ? (argv.splice(argv.indexOf("--front-last"), 1), true) : false;
-const inline = flag("-e", "--eval");
-const [cmd, ...rest] = argv;
+const [cmd, ...rest] = process.argv.slice(2);
 
+const bad = (msg) => { console.error(msg); process.exit(2); };
+const positiveNum = (raw, name) => {
+  if (raw === undefined || String(raw).trim() === "") bad(`${NAME}: ${name} requires a number`);
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) bad(`${NAME}: ${name} must be a positive number (got ${JSON.stringify(raw)})`);
+  return n;
+};
 const run = async (fn) => { try { const v = await fn(); if (v !== undefined) console.log(typeof v === "string" ? v : JSON.stringify(v, null, 2)); } catch (e) { console.error(e.code ? `${e.code}: ${e.message}` : e.message); process.exitCode = 1; } };
 
 if (cmd === "skill") console.log(named(fs.readFileSync(new URL("./skill.md", import.meta.url), "utf8")));
 else if (cmd === "nodejs") {
-  const code = inline ?? (rest[0] ? fs.readFileSync(rest[0], "utf8") : process.stdin.isTTY ? "" : fs.readFileSync(0, "utf8"));
-  if (!code.trim()) { console.error("miu-desk nodejs: give a script on stdin, as a file, or with -e"); process.exit(2); }
-  process.exitCode = await runScript(code, { timeoutMs: (Number(timeout) || 120) * 1000 });
+  let inline, timeoutSec = 120;
+  const pos = [];
+  for (let i = 0; i < rest.length; i++) {
+    const a = rest[i];
+    if (a === "--") { pos.push(...rest.slice(i + 1)); break; }
+    if (a === "-e" || a === "--eval") {
+      if (i + 1 >= rest.length) bad(`${NAME} nodejs: ${a} requires a script`);
+      inline = rest[++i];
+    } else if (a === "--timeout") {
+      if (i + 1 >= rest.length) bad(`${NAME} nodejs: --timeout requires a number`);
+      timeoutSec = positiveNum(rest[++i], "--timeout");
+    } else if (a.startsWith("-")) {
+      bad(`${NAME} nodejs: unknown option ${a}`);
+    } else {
+      pos.push(a);
+    }
+  }
+  let timedOut = false;
+  await run(async () => {
+    const code = inline !== undefined ? inline : (pos[0] ? fs.readFileSync(pos[0], "utf8") : process.stdin.isTTY ? "" : fs.readFileSync(0, "utf8"));
+    if (!code.trim()) { console.error(`${NAME} nodejs: give a script on stdin, as a file, or with -e`); process.exitCode = 2; return; }
+    const rc = await runScript(code, { timeoutMs: timeoutSec * 1000, onTimeout: () => { timedOut = true; } });
+    if (rc) process.exitCode = rc;
+  });
+  if (timedOut) {
+    process.stdout.write("", () => process.exit(1));
+    setTimeout(() => process.exit(1), 50).unref();
+  }
 } else if (cmd === "handoff") {
-  if (!rest[0]) { console.error("usage: miu-desk handoff <app> [reason] | handoff --last [reason] | handoff --screen [reason]"); process.exit(2); }
+  if (!rest[0]) bad(`usage: ${NAME} handoff <app> [reason] | handoff --last [reason] | handoff --screen [--front <app>|--front-last] [reason]`);
   if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
-  else if (rest[0] === "--screen") await run(async () => handOffScreen(rest.slice(1).join(" "), { front: front || frontLast || undefined }));
-  else if (rest[0] === "--stream") await run(async () => {
-    if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error("usage: miu-desk handoff --stream <host:port> [name] [reason]");
+  else if (rest[0] === "--screen") {
+    let front, frontLast = false;
+    let i = 1;
+    while (i < rest.length) {
+      if (rest[i] === "--front") {
+        if (i + 1 >= rest.length) bad(`${NAME} handoff --screen: --front requires an app name`);
+        front = rest[i + 1];
+        i += 2;
+      } else if (rest[i] === "--front-last") {
+        frontLast = true;
+        i += 1;
+      } else break;
+    }
+    await run(async () => handOffScreen(rest.slice(i).join(" "), { front: front || frontLast || undefined }));
+  } else if (rest[0] === "--stream") await run(async () => {
+    if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error(`usage: ${NAME} handoff --stream <host:port> [name] [reason]`);
     const { startHandoff } = await import("./handoff.mjs");
     const link = await startHandoff({ stream: rest[1], app: rest[2] || "手机", reason: rest.slice(3).join(" ") });
     return { handedOff: rest[2] || "手机", url: link?.url ?? null, again: link?.again === true };
@@ -59,11 +96,34 @@ else if (cmd === "nodejs") {
   else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
 } else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(rest.join(" ") || undefined); return { ownerOperated: h?.operated === true, hadLink: !!h }; });
 else if (cmd === "record") {
-  const [action, target, file] = rest;
-  if (action === "start" && target) await run(async () => record(target, { path: file, ...(fps ? { fps: Number(fps) } : {}), ...(minutes ? { minutes: Number(minutes) } : {}), ...(noAudio ? { audio: false } : {}) }));
-  else if (action === "stop") await run(async () => stopRecording(target));
+  const [action, ...rargs] = rest;
+  if (action === "start") {
+    let fps, minutes, noAudio = false;
+    const pos = [];
+    for (let i = 0; i < rargs.length; i++) {
+      const a = rargs[i];
+      if (a === "--fps") {
+        if (i + 1 >= rargs.length) bad(`${NAME} record start: --fps requires a number`);
+        fps = positiveNum(rargs[++i], "--fps");
+      } else if (a === "--minutes") {
+        if (i + 1 >= rargs.length) bad(`${NAME} record start: --minutes requires a number`);
+        minutes = positiveNum(rargs[++i], "--minutes");
+      } else if (a === "--no-audio") {
+        noAudio = true;
+      } else if (a === "--screen") {
+        pos.push(a);
+      } else if (a.startsWith("-")) {
+        bad(`${NAME} record start: unknown option ${a}`);
+      } else {
+        pos.push(a);
+      }
+    }
+    const [target, file] = pos;
+    if (!target || pos.length > 2) bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio]`);
+    await run(async () => record(target, { path: file, ...(fps !== undefined ? { fps } : {}), ...(minutes !== undefined ? { minutes } : {}), ...(noAudio ? { audio: false } : {}) }));
+  } else if (action === "stop") await run(async () => stopRecording(rargs[0]));
   else if (action === "list") await run(recordings);
-  else { console.error("usage: miu-desk record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list"); process.exit(2); }
+  else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list`);
 }
 else if (cmd === "status") await run(status);
 else if (cmd === "apps") await run(apps);

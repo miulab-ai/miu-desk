@@ -85,7 +85,7 @@ export async function startHandoff({ window, app, reason = "", stream }) {
   const r = relay();
   if (!r) return null;
   const was = readJson(file, null);
-  if (was && was.pid && alive(was.pid) && was.window === window && !!was.stream === !!stream && was.relay === r.base) {
+  if (was && was.pid && alive(was.pid) && was.window === window && (was.stream || "") === (stream || "") && was.relay === r.base) {
     writeState(file, { ...was, app: app ?? was.app, reason: reason || was.reason, control: "owner" });
     try { process.kill(was.pid, "SIGUSR1"); } catch {}
     return { url: `${r.link}/h/${was.id}#k=${was.key}`, again: true };
@@ -112,6 +112,10 @@ export async function stopHandoff(why) {
   if (state.pid) {
     try { process.kill(state.pid, "SIGTERM"); } catch {}
     for (let i = 0; i < 20 && alive(state.pid); i++) await sleep(100);
+    if (alive(state.pid)) {
+      try { process.kill(state.pid, "SIGKILL"); } catch {}
+      for (let i = 0; i < 10 && alive(state.pid); i++) await sleep(50);
+    }
   }
   const operated = readJson(file, state).operated === true;
   for (const ext of [".json", ".jpg", ".log"]) { try { fs.rmSync(file.replace(/\.json$/, ext), { force: true }); } catch {} }
@@ -155,21 +159,34 @@ async function host(path) {
   const isOpen = (x) => { try { return !!x && x.isOpen(); } catch { return false; } };
   // To one browser (n), or every one (0): straight when it is reached directly, else through the relay.
   // The direct channel carries a message in pieces of 16 KB, each led by one byte: 1 on the last piece.
+  const MAX_WS_BUFFER = 2 * 1024 * 1024;
   const viaRelay = (n, sealed, droppable = false) => {
     if (!up()) return;
+    if (droppable && ws.bufferedAmount > MAX_WS_BUFFER) return;
     const lead = Buffer.alloc(5);
     lead.writeUInt32BE(n);
     lead[4] = droppable ? 1 : 0;
-    ws.send(Buffer.concat([lead, sealed]));
+    try { ws.send(Buffer.concat([lead, sealed])); }
+    catch (err) { log(`relay send: ${err?.message || err}`); }
   };
   const toGuest = (n, sealed, droppable = false) => {
     const g = guests.get(n);
     if (g && isOpen(g.dc)) {
-      for (let at = 0; at < sealed.length; at += 16000) {
-        const end = Math.min(sealed.length, at + 16000);
-        g.dc.sendMessageBinary(Buffer.concat([Buffer.from([end === sealed.length ? 1 : 0]), sealed.subarray(at, end)]));
+      try {
+        for (let at = 0; at < sealed.length; at += 16000) {
+          const end = Math.min(sealed.length, at + 16000);
+          g.dc.sendMessageBinary(Buffer.concat([Buffer.from([end === sealed.length ? 1 : 0]), sealed.subarray(at, end)]));
+        }
+        return;
+      } catch (err) {
+        log(`browser ${n}: direct send failed, back to the relay (${err?.message || err})`);
+        const dc = g.dc;
+        g.dc = null;
+        try { dc?.close(); } catch {}
+        needFull = true;
       }
-    } else viaRelay(n, sealed, droppable);
+    }
+    viaRelay(n, sealed, droppable);
   };
   const toAll = (sealed, droppable = false) => { for (const n of guests.keys()) toGuest(n, sealed, droppable); };
 
@@ -191,6 +208,7 @@ async function host(path) {
       idleTimer = null;
       if (control !== "owner" || !guests.size) return;
       control = "agent";
+      queue.length = 0;
       actedInTurn = false;
       save({ control: "agent" });
       broadcastStatus();
@@ -200,6 +218,7 @@ async function host(path) {
   const setControl = (who, { notify = true } = {}) => {
     if ((who !== "owner" && who !== "agent") || control === who) return;
     control = who;
+    if (who === "agent") queue.length = 0;
     actedInTurn = false;
     clearIdle();
     save({ control });
@@ -231,8 +250,10 @@ async function host(path) {
       // handed control back to the agent, closing the page after watching should not interrupt it.
       if (control !== "owner") return;
       closedTimer = setTimeout(() => {
+        closedTimer = null;
         if (guests.size || control !== "owner") return;
         control = "agent";
+        queue.length = 0;
         actedInTurn = false;
         save({ control: "agent" });
         tell("closed", operated ? "主人关掉了交接页面(期间操作过),控制权已自动交回给助理。" : "主人打开过交接页面,未操作即关闭,控制权已自动交回给助理。");
@@ -245,6 +266,9 @@ async function host(path) {
     over = true;
     clearIdle();
     clearTimeout(closedTimer);
+    closedTimer = null;
+    clearTimeout(agentTimer);
+    agentTimer = null;
     try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
     log(`over: ${message}`);
     process.exit(0);
@@ -257,6 +281,8 @@ async function host(path) {
     control = "owner";
     actedInTurn = false;
     clearIdle();
+    clearTimeout(closedTimer);
+    closedTimer = null;
     sendMeta(0);
     broadcastStatus();
   });
@@ -265,7 +291,7 @@ async function host(path) {
 
   // ---- what is shown and operated: one window of this Mac, or a screen that streams itself ----
   const shot = path.replace(/\.json$/, ".jpg");
-  let cast = null, meta = null, agentAt = 0;
+  let cast = null, meta = null, agentAt = 0, agentTimer = null;
   // To a stream, one JSON line per action on the connection the video comes by; without video, nowhere.
   const line = (o) => { if (!cast) return { ok: false, error: "no video connection" }; try { cast.write(JSON.stringify(o) + "\n"); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; } };
   const finger = (phase, x, y) => line({ t: "touch", phase, x, y });
@@ -296,25 +322,35 @@ async function host(path) {
   const sendMeta = (n) => { if (!meta) return; const m = frame({ meta: { ...meta, app: state.app, reason: state.reason, screen: state.stream ? "phone" : state.window === 0 ? "screen" : "window", ...(state.window === 0 ? { title: "" } : {}) } }); n ? toGuest(n, m) : toAll(m); };
 
   // The owner's input, in the order it was made, from whichever browser.
+  const MAX_QUEUE = 256;
   const queue = [];
   let busy = false;
   const pump = async () => {
     if (busy) return;
     busy = true;
-    while (queue.length && !over) {
-      const e = queue.shift();
-      const n = (v) => Number(v) || 0;
-      let out;
-      if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
-      else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
-      else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)), pixels: e.pixels === true });
-      else if (e.t === "mouse") out = await target.mouse({ phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) });
-      else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
-      else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
-      if (out && !out.ok) log(`${e.t} refused: ${out.error}`);   // never the text that was typed
-      wake();
+    try {
+      while (queue.length && !over && control === "owner") {
+        const e = queue.shift();
+        const n = (v) => Number(v) || 0;
+        let out;
+        try {
+          if (e.t === "click") out = await target.click({ x: n(e.x), y: n(e.y), right: e.right === true, count: n(e.count) });
+          else if (e.t === "drag") out = await target.drag({ x: n(e.x), y: n(e.y), x2: n(e.x2), y2: n(e.y2) });
+          else if (e.t === "scroll") out = await target.scroll({ x: n(e.x), y: n(e.y), dx: Math.trunc(n(e.dx)), dy: Math.trunc(n(e.dy)), pixels: e.pixels === true });
+          else if (e.t === "mouse") out = await target.mouse({ phase: String(e.phase), x: n(e.x), y: n(e.y), right: e.right === true, count: Math.max(1, Math.min(3, n(e.count) || 1)) });
+          else if (e.t === "type") out = await target.type({ text: String(e.text ?? "").slice(0, 2000) });
+          else if (e.t === "key") out = await target.key({ combo: String(e.combo ?? "") });
+        } catch (err) {
+          log(`${e.t} error: ${err?.message || err}`);
+          continue;
+        }
+        if (out && !out.ok) log(`${e.t} refused: ${out.error}`);   // never the text that was typed
+        wake();
+      }
+      if (control !== "owner") queue.length = 0;
+    } finally {
+      busy = false;
     }
-    busy = false;
   };
 
   // ---- the video (and the phone's sound), from Miu Desk (see Caster there) or the stream ----
@@ -329,31 +365,41 @@ async function host(path) {
   const needsCast = () => [...guests.values()].some((g) => state.stream || g.video);
   const stopCast = () => { const c = cast; cast = null; flowing = false; try { c?.destroy(); } catch {} };
   const keyFrame = () => { if (state.stream) line({ t: "k" }); else try { cast?.write("k"); } catch {} };
+  const MAX_CAST_FRAME = 8 << 20;
   const startCast = () => {
     if (cast || over) return;
     const sock = cast = state.stream ? net.connect({ host: streamHost, port: Number(streamPort) }) : net.connect(DESK_SOCK);
     let buf = Buffer.alloc(0);
+    // Through adb forward a source that is not there still "connects", then closes without a word.
+    let heard = false;
     sock.on("connect", () => sock.write(JSON.stringify(state.stream ? { fps: 30, bitrate: 3_000_000, maxSide: 1600, audio: true } : { cmd: "cast", window: state.window, owner: true, fps: 30, bitrate: 6_000_000 }) + "\n"));
     sock.on("data", (d) => {
+      heard = true;
+      if (source !== "ok") { source = "ok"; broadcastStatus(); }
+      if (buf.length + d.length > MAX_CAST_FRAME * 2 + 65536) { log("video: frame buffer exceeded limit"); sock.destroy(); return; }
       buf = buf.length ? Buffer.concat([buf, d]) : d;
       while (buf.length >= 5) {
         const len = buf.readUInt32BE(0);
+        if (len < 1 || len > MAX_CAST_FRAME) { log(`video: invalid frame length ${len}`); sock.destroy(); return; }
         if (buf.length < 4 + len) break;
-        const kind = buf[4], body = buf.subarray(5, 4 + len);
+        const kind = buf[4], body = Buffer.from(buf.subarray(5, 4 + len));
         buf = buf.subarray(4 + len);
         if (cast !== sock) continue;
         try {
           if (kind === 77) { meta = JSON.parse(body.toString()); sendMeta(0); }
-          else if (kind === 83) { agentAt = Date.now(); broadcastStatus(); setTimeout(broadcastStatus, 4100); }
+          else if (kind === 83) {
+            agentAt = Date.now();
+            broadcastStatus();
+            clearTimeout(agentTimer);
+            agentTimer = setTimeout(() => { agentTimer = null; broadcastStatus(); }, 4100);
+          }
           else if (kind === 69) log(`video: ${JSON.parse(body.toString()).error}`);
           else if (kind === 86) media(true, body);
           else if (kind === 65) media(false, body);
         } catch (err) { log(`video: ${err.message}`); }
       }
+      buf = buf.length ? Buffer.from(buf) : Buffer.alloc(0);
     });
-    // Through adb forward a source that is not there still "connects", then closes without a word.
-    let heard = false;
-    sock.on("data", () => { heard = true; if (source !== "ok") { source = "ok"; broadcastStatus(); } });
     const gone = () => { if (cast === sock) { if (state.stream && !heard) revive(); cast = null; flowing = false; gop = []; needFull = true; acked = seq; wake(); if (needsCast() && !over) setTimeout(startCast, 1500); } };
     sock.on("error", gone);
     sock.on("close", gone);
@@ -471,6 +517,7 @@ async function host(path) {
     const tail = queue[queue.length - 1];
     if (tail && e.t === "mouse" && e.phase === "move" && tail.t === "mouse" && tail.phase === "move") { queue[queue.length - 1] = e; return; }
     if (tail && e.t === "scroll" && e.pixels && tail.t === "scroll" && tail.pixels) { tail.dx = (Number(tail.dx) || 0) + (Number(e.dx) || 0); tail.dy = (Number(tail.dy) || 0) + (Number(e.dy) || 0); return; }
+    if (queue.length >= MAX_QUEUE) return;
     queue.push(e);
     pump();
   }
@@ -479,7 +526,7 @@ async function host(path) {
     if (over) return;
     const w = new WebSocket(`${state.relay.replace(/^http/, "ws")}/h/${state.id}/host`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { w.send(JSON.stringify({ hostKey: state.hostKey })); ws = w; needFull = true; acked = seq; wake(); };
+    w.onopen = () => { try { w.send(JSON.stringify({ hostKey: state.hostKey })); } catch {} ws = w; needFull = true; acked = seq; wake(); };
     w.onmessage = (m) => {
       if (typeof m.data !== "string") { const b = Buffer.from(m.data); if (b.length > 4) incoming(b.readUInt32BE(0), b.subarray(4)); return; }
       let c;
@@ -488,14 +535,17 @@ async function host(path) {
       const before = guests.size;
       const now = new Set(c.guests.map(Number));
       let explicitBye = false;
+      const joined = [];
       for (const [n, g] of guests) if (!now.has(n)) { if (g.bye) explicitBye = true; drop(g); guests.delete(n); }
       for (const n of now) if (!guests.has(n)) {
         guests.set(n, { pc: null, dc: null, video: null, audio: null, bye: false, at: Date.now() });
+        joined.push(n);
         sendMeta(n);
         if (state.stream) { keyFrame(); replay(n); }   // a browser decoding through the relay starts at a key frame
         needFull = true; acked = seq;
       }
       if (guests.size !== before) { viewersChanged(before, guests.size, explicitBye); broadcastStatus(); }
+      else if (joined.length) { const st = frame(status()); for (const n of joined) toGuest(n, st); }
       keepCast();
       wake();
     };
@@ -523,14 +573,19 @@ async function host(path) {
     const res = await target.look(full);
     if (!res?.ok) {
       log(`could not look: ${res?.error || "no answer"}`);
-      if (++misses >= 3) return finish("这个窗口已经关掉了。");
-      await sleep(700);
+      const windowGone = res?.code === "no_window" || /\bno window \d+ on screen\b|the window is closed/i.test(res?.error || "");
+      if (windowGone) {
+        if (++misses >= 3) return finish("这个窗口已经关掉了。");
+      } else {
+        misses = 0;
+      }
+      await nap(windowGone ? 700 : 1500);
       continue;
     }
     misses = 0;
     let picture = null;
     if (!res.same) {
-      try { picture = fs.readFileSync(shot); } catch { await sleep(300); continue; }
+      try { picture = await fs.promises.readFile(shot); } catch { await sleep(300); continue; }
       const sealed = frame({ n: ++seq, w: res.frameW, h: res.frameH, pw: res.pixelW, ph: res.pixelH, patch: res.patch, app: state.app, title: state.window === 0 ? "" : res.title, reason: state.reason, type: target.type }, picture);
       for (const [n, g] of guests) if (!g.video) toGuest(n, sealed);
       needFull = false; lastSend = Date.now(); same = 0;

@@ -32,9 +32,24 @@ export class DeskError extends Error {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // What every script of one holder shares: the last tree it was shown per window (for { changes: true }).
+const MAX_SEEN = 20;
 const stateFile = join(RUN, `desk-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
-const memory = readJson(stateFile, { seen: {} });
-const saveMemory = () => { try { fs.mkdirSync(RUN, { recursive: true }); fs.writeFileSync(stateFile, JSON.stringify(memory)); } catch {} };
+const rawMemory = readJson(stateFile, null);
+const memory = rawMemory && typeof rawMemory === "object"
+  ? { ...rawMemory, seen: rawMemory.seen && typeof rawMemory.seen === "object" ? rawMemory.seen : {} }
+  : { seen: {} };
+const saveMemory = () => {
+  try {
+    const keys = Object.keys(memory.seen);
+    if (keys.length > MAX_SEEN) {
+      for (const k of keys.slice(0, keys.length - MAX_SEEN)) delete memory.seen[k];
+    }
+    fs.mkdirSync(RUN, { recursive: true });
+    const tmp = `${stateFile}.tmp.${process.pid}.${Date.now()}`;
+    fs.writeFileSync(tmp, JSON.stringify(memory), { mode: 0o600 });
+    fs.renameSync(tmp, stateFile);
+  } catch {}
+};
 
 // The window this holder last bound: what `miu-desk handoff` with no app gives the owner.
 const remember = (w) => { if (memory.last?.window === w.windowId) return; memory.last = { app: w.app, bundle: w.bundle, window: w.windowId }; saveMemory(); };
@@ -108,9 +123,14 @@ async function desk(req, timeoutMs) {
 const config = () => readJson(join(HOME, "config.json"), {})?.desk || {};
 
 let shotN = 0;
+function fileStamp() {
+  const d = new Date();
+  const ms = String(d.getMilliseconds()).padStart(3, "0");
+  return `${d.toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}-${ms}-${process.pid}`;
+}
 function shotPath() {
   fs.mkdirSync(OUT, { recursive: true });
-  return join(OUT, `window-${new Date().toTimeString().slice(0, 8).replace(/:/g, "")}-${++shotN}.jpg`);
+  return join(OUT, `window-${fileStamp()}-${++shotN}.jpg`);
 }
 
 const point = (v) => Array.isArray(v) ? { x: v[0], y: v[1] } : v && typeof v === "object" && "x" in v ? { x: v.x, y: v.y } : null;
@@ -187,6 +207,7 @@ class Window {
     if (!this.#nodes.length && !res.shot) res = { ...res, ...(await desk({ cmd: "state", window: this.windowId, text: false, shot: shotPath() })) };
     const lines = Object.fromEntries(this.#nodes.map((n) => [n.id, " ".repeat(Math.min(n.depth, 12)) + nodeLine(n)]));
     const before = memory.seen[this.seenKey];
+    delete memory.seen[this.seenKey];
     memory.seen[this.seenKey] = lines;
     saveMemory();
     const head = `${this.app} · window ${this.windowId}${this.#title ? ` "${this.#title}"` : ""} · ${this.#size.width}×${this.#size.height}`;
@@ -237,12 +258,20 @@ class Window {
   }
 
   // Every action returns a receipt: what was dispatched and how. It does not say what the app did with it.
+  // Actions never silently rebind to another window: stale refs/coordinates must not be sent to a different window.
   async #act(action, target, req) {
     if (ownerHasControl()) throw new DeskError("the owner has control on the hand-off page; wait until they hand control back (reading the screen still works).", "DESK_OWNER_BUSY");
     await lease();
-    const moved = await this.#rebind();
-    const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
-    return { action, target, ...(res.how ? { how: res.how } : {}), ...(moved ? { notice: moved } : {}) };
+    try {
+      const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
+      return { action, target, ...(res.how ? { how: res.how } : {}) };
+    } catch (e) {
+      if (e instanceof DeskError && (e.code === "DESK_NO_WINDOW" || /\bno window \d+ on screen\b|the window is closed/i.test(e.message))) {
+        this.#nodes = null;
+        throw new DeskError(`window ${this.windowId} of ${this.app} has closed; call app(${JSON.stringify(this.app)}) or win.snapshot() before acting on another window.`, "DESK_WINDOW_CLOSED");
+      }
+      throw e;
+    }
   }
 
   /** Click an element. { button: "right" } for the context menu, { clickCount: 2 } for a double click. */
@@ -406,7 +435,7 @@ export async function record(target = "screen", { path, fps = 30, minutes = 30, 
     if (!w) throw new DeskError(`${info.name} shows no window${window === undefined ? "" : ` matching ${JSON.stringify(window)}`} to record.`, "DESK_NO_WINDOW");
     id = w.id; label = info.name;
   }
-  if (!path) { fs.mkdirSync(OUT, { recursive: true }); path = join(OUT, `recording-${label.replace(/[^\p{L}\p{N}.-]+/gu, "_")}-${new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-")}.mp4`); }
+  if (!path) { fs.mkdirSync(OUT, { recursive: true }); path = join(OUT, `recording-${label.replace(/[^\p{L}\p{N}.-]+/gu, "_")}-${fileStamp()}-${++shotN}.mp4`); }
   const r = await desk({ cmd: "record", action: "start", window: id, path: resolve(path), fps, minutes, audio }, 60_000);
   return { id: r.id, path: r.path, app: r.app, title: r.title, width: r.width, height: r.height, audio: r.audio, stopsAfterMinutes: minutes };
 }
@@ -471,19 +500,25 @@ export function help(topic) {
 }
 
 /** Runs one script. It sees app, apps, status, finish, handOff, handOffScreen, takeBack, record, stopRecording, recordings, help, sleep and console; it runs in Node, so `await import("node:fs")` and the like work. */
-export async function runScript(code, { timeoutMs = 120_000 } = {}) {
+export async function runScript(code, { timeoutMs = 120_000, onTimeout } = {}) {
   const AsyncFunction = (async () => {}).constructor;
   const show = (v) => (typeof v === "string" ? v : JSON.stringify(v, null, 2));
   const log = (...a) => emit(a.map(show).join(" "));
-  let timer;
+  let timer, timedOut = false;
   try {
     await Promise.race([
       new AsyncFunction("app", "apps", "status", "finish", "handOff", "handOffScreen", "takeBack", "record", "stopRecording", "recordings", "help", "sleep", "console", code)(app, apps, status, finish, handOff, handOffScreen, takeBack, record, stopRecording, recordings, help, sleep, { log, error: log, warn: log, info: log }),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new DeskError(`the script ran longer than ${timeoutMs / 1000} s and was stopped; what it had done stays done. Split it into shorter scripts, or pass --timeout.`, "DESK_SCRIPT_TIMEOUT")), timeoutMs); }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new DeskError(`the script ran longer than ${timeoutMs / 1000} s and was stopped; what it had done stays done. Split it into shorter scripts, or pass --timeout.`, "DESK_SCRIPT_TIMEOUT"));
+        }, timeoutMs);
+      }),
     ]);
     return 0;
   } catch (e) {
     emit(e instanceof DeskError ? `${e.code}: ${e.message}` : `error: ${e?.stack || e}`);
+    if (timedOut) onTimeout?.();
     return 1;
   } finally { clearTimeout(timer); }
 }
