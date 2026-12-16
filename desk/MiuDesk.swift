@@ -490,6 +490,50 @@ func captureDirect(_ w: Win, _ path: String, _ pw: Int, _ ph: Int, native: Bool)
 // in pixels from the top-left, whose picture is at `path`. nil: could not take the picture this way.
 var lastPictures: [String: (w: Int, h: Int, rowBytes: Int, data: Data)] = [:]
 
+/// Composites the live macOS cursor onto a hand-off capture context (`CGWindowListCreateImage`
+/// omits the hardware cursor plane). Returns the cursor's window-relative point when inside bounds.
+@discardableResult
+func drawCursor(in ctx: CGContext, window w: Win, pw: Int, ph: Int) -> [Int]? {
+    guard let loc = CGEvent(source: nil)?.location, w.bounds.width > 0, w.bounds.height > 0 else { return nil }
+    guard w.bounds.insetBy(dx: -48, dy: -48).contains(loc) else { return nil }
+    let rx = Double(loc.x - w.bounds.minX), ry = Double(loc.y - w.bounds.minY)
+    let sx = Double(pw) / Double(w.bounds.width), sy = Double(ph) / Double(w.bounds.height)
+    let tipX = rx * sx, tipY = ry * sy
+    let inBounds = w.bounds.contains(loc) ? [Int(rx.rounded()), Int(ry.rounded())] : nil
+
+    if let cur = NSCursor.currentSystem, cur.image.size.width > 0, cur.image.size.height > 0 {
+        let cw = Double(cur.image.size.width) * sx, ch = Double(cur.image.size.height) * sy
+        var proposed = CGRect(x: 0, y: 0, width: cw, height: ch)
+        if let cg = cur.image.cgImage(forProposedRect: &proposed, context: nil, hints: nil) {
+            let left = tipX - Double(cur.hotSpot.x) * sx
+            let top = tipY - Double(cur.hotSpot.y) * sy
+            let rect = CGRect(x: left, y: Double(ph) - top - ch, width: cw, height: ch)
+            ctx.saveGState()
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: rect)
+            ctx.restoreGState()
+            return inBounds
+        }
+    }
+    // Crisp vector arrow fallback when the system cursor bitmap is unavailable.
+    let s = max(1.0, (sx + sy) / 2.0)
+    let pts: [(Double, Double)] = [(0, 0), (0, 17), (4.2, 13.4), (7.2, 19.6), (9.6, 18.5), (6.6, 12.2), (12.2, 12.2)]
+    ctx.saveGState()
+    ctx.beginPath()
+    for (i, p) in pts.enumerated() {
+        let pt = CGPoint(x: tipX + p.0 * s, y: Double(ph) - (tipY + p.1 * s))
+        if i == 0 { ctx.move(to: pt) } else { ctx.addLine(to: pt) }
+    }
+    ctx.closePath()
+    ctx.setFillColor(CGColor(gray: 0.05, alpha: 1))
+    ctx.setStrokeColor(CGColor(gray: 1, alpha: 1))
+    ctx.setLineWidth(1.5 * s)
+    ctx.setLineJoin(.round)
+    ctx.drawPath(using: .fillStroke)
+    ctx.restoreGState()
+    return inBounds
+}
+
 func captureDelta(_ w: Win, _ path: String, key: String, full: Bool) -> [String: Any]? {
     guard let fn = windowImage else { return nil }
     let shot = w.id == 0
@@ -500,6 +544,7 @@ func captureDelta(_ w: Win, _ path: String, key: String, full: Bool) -> [String:
     guard let ctx = CGContext(data: nil, width: pw, height: ph, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
           let base = ctx.data else { return nil }
     ctx.draw(image, in: CGRect(x: 0, y: 0, width: pw, height: ph))
+    let cursor = drawCursor(in: ctx, window: w, pw: pw, ph: ph)
     let rowBytes = ctx.bytesPerRow
     var x0 = 0, y0 = 0, x1 = pw, y1 = ph   // the changed box, x1 and y1 exclusive
     if !full, let prev = lastPictures[key], prev.w == pw, prev.h == ph, prev.rowBytes == rowBytes {
@@ -526,7 +571,11 @@ func captureDelta(_ w: Win, _ path: String, key: String, full: Bool) -> [String:
             x1 = min(pw, (right + 8) / 16 * 16 + 16); y1 = min(ph, (bottom + 8) / 16 * 16 + 16)
             return false
         }
-        if same { return ["pixelW": pw, "pixelH": ph, "same": true] }
+        if same {
+            var res: [String: Any] = ["pixelW": pw, "pixelH": ph, "same": true]
+            if let cursor { res["cursor"] = cursor }
+            return res
+        }
     }
     lastPictures[key] = (pw, ph, rowBytes, Data(bytes: base, count: rowBytes * ph))
     if lastPictures.count > 8 { lastPictures = lastPictures.filter { $0.key == key } }
@@ -534,7 +583,9 @@ func captureDelta(_ w: Win, _ path: String, key: String, full: Bool) -> [String:
           let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.jpeg" as CFString, 1, nil) else { return nil }
     CGImageDestinationAddImage(dest, part, [kCGImageDestinationLossyCompressionQuality: 0.6] as CFDictionary)
     guard CGImageDestinationFinalize(dest) else { return nil }
-    return ["pixelW": pw, "pixelH": ph, "patch": [x0, y0, x1 - x0, y1 - y0]]
+    var res: [String: Any] = ["pixelW": pw, "pixelH": ph, "patch": [x0, y0, x1 - x0, y1 - y0]]
+    if let cursor { res["cursor"] = cursor }
+    return res
 }
 
 func capture(_ w: Win, _ path: String, native: Bool = false) throws -> (Int, Int) {
