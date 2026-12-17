@@ -219,7 +219,8 @@
   const byePacket = await seal({ t: "bye" });
   addEventListener("pagehide", () => {
     if (over) return;
-    try { if (dc && dc.readyState === "open") dc.send(byePacket); else if (ws && ws.readyState === 1) ws.send(byePacket); } catch {}
+    try { if (dc && dc.readyState === "open") dc.send(byePacket); } catch {}
+    try { if (ws && ws.readyState === 1) { ws.send(byePacket); ws.close(1000); } } catch {}
   });
 
   const stage = $("stage"), box = $("box"), canvas = $("screen"), video = $("video"), pen = canvas.getContext("2d"), keys = $("keys");

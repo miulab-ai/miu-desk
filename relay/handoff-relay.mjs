@@ -35,6 +35,8 @@ const SAFE_HOST = /^[A-Za-z0-9.:[\]-]+$/;
 const MAX_FRAME = 3 << 20, MAX_EVENT = 64 << 10, MAX_PARTS = 256;
 const HOST_GONE_MS = 5 * 60_000, LIFE_MS = 24 * 60 * 60_000, MAX_GUESTS = 8, MAX_SESSIONS = 1024;
 const HOST_AUTH_MS = Number(process.env.HOST_AUTH_MS) || 10_000;
+const HEARTBEAT_MS = Number(process.env.RELAY_HEARTBEAT_MS) || 20_000;
+const HEARTBEAT_TIMEOUT_MS = Number(process.env.RELAY_HEARTBEAT_TIMEOUT_MS) || 50_000;
 const BEHIND = 4 << 20, MAX_BACKLOG = 16 << 20;
 
 const sessions = new Map();
@@ -58,10 +60,11 @@ function accept(req, socket, headBuf, max, onMessage, onClose) {
   socket.setNoDelay(true);
   const maxBuf = max * 2 + 65536;
   let buf = headBuf && headBuf.length ? Buffer.from(headBuf) : Buffer.alloc(0);
-  let parts = [], kind = 0, size = 0, closed = false;
+  let parts = [], kind = 0, size = 0, closed = false, lastSeen = Date.now();
   const gone = () => { if (!closed) { closed = true; onClose(); } };
   const conn = {
     socket,
+    get lastSeen() { return lastSeen; },
     send(data) {
       if (closed || socket.destroyed) return;
       if (socket.writableLength > MAX_BACKLOG) return conn.close(1008);
@@ -98,6 +101,7 @@ function accept(req, socket, headBuf, max, onMessage, onClose) {
       for (let i = 0; i < len; i++) payload[i] ^= mask[i & 3];
       buf = buf.subarray(at + 4 + len);
       if (op === 8) return conn.close(1000);
+      lastSeen = Date.now();
       if (op === 9) {
         if (!closed && !socket.destroyed) {
           try { socket.write(Buffer.concat([head(10, payload.length), payload])); } catch { return conn.close(1011); }
@@ -151,10 +155,16 @@ setInterval(() => {
   for (const [id, s] of sessions) {
     if (s.ended) continue;
     if ((!s.host && now - s.hostGone > HOST_GONE_MS) || now - s.created > LIFE_MS) { end(id, s); continue; }
-    s.host?.ping();
-    for (const g of s.guests.values()) g.ping();
+    if (s.host) {
+      if (now - s.host.lastSeen > HEARTBEAT_TIMEOUT_MS) s.host.close(1001);
+      else s.host.ping();
+    }
+    for (const g of [...s.guests.values()]) {
+      if (now - g.lastSeen > HEARTBEAT_TIMEOUT_MS) g.close(1001);
+      else g.ping();
+    }
   }
-}, 20_000).unref();
+}, HEARTBEAT_MS).unref();
 
 const server = http.createServer((req, res) => {
   let url;

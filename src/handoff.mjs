@@ -44,6 +44,8 @@ const IDLE_MS = Number(process.env.MIU_DESK_IDLE_MS) || 120_000;
 const BYE_MS = Number(process.env.MIU_DESK_BYE_MS) || 5_000;
 /** After an unannounced disconnect (backgrounded mobile browser / 2FA switch / network drop), wait longer before falling back to closed. */
 const GONE_MS = Number(process.env.MIU_DESK_GONE_MS) || 120_000;
+/** If a connected browser stops sending its 2s keepalive pings (half-open mobile socket), treat it as disconnected. */
+const GUEST_STALE_MS = Number(process.env.MIU_DESK_GUEST_STALE_MS) || 30_000;
 const file = join(RUN, `handoff-${HOLDER.replace(/[^\w.-]+/g, "_")}.json`);
 const b64 = (buf) => Buffer.from(buf).toString("base64url");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -86,13 +88,13 @@ export async function startHandoff({ window, app, reason = "", stream }) {
   if (!r) return null;
   const was = readJson(file, null);
   if (was && was.pid && alive(was.pid) && was.window === window && (was.stream || "") === (stream || "") && was.relay === r.base) {
-    writeState(file, { ...was, app: app ?? was.app, reason: reason || was.reason, control: "owner" });
+    writeState(file, { ...was, app: app ?? was.app, reason: reason || was.reason });
     try { process.kill(was.pid, "SIGUSR1"); } catch {}
     return { url: `${r.link}/h/${was.id}#k=${was.key}`, again: true };
   }
   await stopHandoff();
   // A stream's source may have gone to sleep by the time someone opens the link: MIU_DESK_STREAM_WAKE is a shell command that brings it back.
-  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onEvent: r.onEvent, holder: HOLDER, window, app, stream, reason, wake: stream ? process.env.MIU_DESK_STREAM_WAKE || "" : "", started: Date.now(), operated: false, control: "owner" };
+  const state = { id: b64(crypto.randomBytes(18)), hostKey: b64(crypto.randomBytes(24)), key: b64(crypto.randomBytes(32)), relay: r.base, stun: r.stun, onEvent: r.onEvent, holder: HOLDER, window, app, stream, reason, wake: stream ? process.env.MIU_DESK_STREAM_WAKE || "" : "", started: Date.now(), operated: false, control: "agent" };
   fs.mkdirSync(RUN, { recursive: true });
   writeState(file, state);
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), file], { detached: true, stdio: "ignore", env: process.env });
@@ -154,6 +156,7 @@ async function host(path) {
   // ---- the browsers that have the link open: each its own connection ----
   // n → { pc, dc, video, audio (open tracks: { track, cfg, base }), at (last heard from) }
   const guests = new Map();
+  const staleGuests = new Set();
   let ws = null, over = false;
   const up = () => ws && ws.readyState === 1;
   const isOpen = (x) => { try { return !!x && x.isOpen(); } catch { return false; } };
@@ -191,7 +194,9 @@ async function host(path) {
   const toAll = (sealed, droppable = false) => { for (const n of guests.keys()) toGuest(n, sealed, droppable); };
 
   // ---- continuous two-state control ("owner" ↔ "agent") and events told to the task ----
-  let control = state.control === "agent" ? "agent" : "owner";
+  // Never lock out the agent with `control = "owner"` while zero browsers have connected:
+  // grant control immediately when the owner opens the link (`grantOnJoin`).
+  let control = "agent", grantOnJoin = true;
   let operated = state.operated === true, actedInTurn = false, idleTimer = null, closedTimer = null, everOpened = false;
   const save = (patch) => { try { writeState(path, { ...readJson(path, state), ...patch }); } catch {} };
   const tell = (event, text) => {
@@ -237,7 +242,17 @@ async function host(path) {
     armIdle();
   };
   const viewersChanged = (before, now, explicitBye = false) => {
-    if (now > 0) { clearTimeout(closedTimer); closedTimer = null; if (actedInTurn && control === "owner" && !idleTimer) armIdle(); }
+    if (now > 0) {
+      clearTimeout(closedTimer); closedTimer = null;
+      if (before === 0 && grantOnJoin) {
+        grantOnJoin = false;
+        control = "owner";
+        actedInTurn = false;
+        clearIdle();
+        save({ control });
+      }
+      if (actedInTurn && control === "owner" && !idleTimer) armIdle();
+    }
     if (before === 0 && now > 0) {
       if (!everOpened) tell("opened", "主人打开了交接页面。");
       everOpened = true;
@@ -261,28 +276,40 @@ async function host(path) {
     }
   };
 
+  let staleTimer = null;
   const finish = async (message) => {
     if (over) return;
     over = true;
     clearIdle();
     clearTimeout(closedTimer);
     closedTimer = null;
+    clearInterval(staleTimer);
+    staleTimer = null;
     clearTimeout(agentTimer);
     agentTimer = null;
     try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
     log(`over: ${message}`);
     process.exit(0);
   };
-  // Re-handed off by the same task while the link is still open: update reason/app and give control back to the owner.
+  // Re-handed off by the same task while the link is still open: update reason/app, give control
+  // back to the owner immediately if a browser is connected, or arm grantOnJoin without locking
+  // out the agent while nobody has the page open.
   process.on("SIGUSR1", () => {
     const next = readJson(path, state);
     state.app = next.app ?? state.app;
     state.reason = next.reason ?? state.reason;
-    control = "owner";
     actedInTurn = false;
     clearIdle();
     clearTimeout(closedTimer);
     closedTimer = null;
+    if (guests.size > 0) {
+      control = "owner";
+      grantOnJoin = false;
+    } else {
+      control = "agent";
+      grantOnJoin = true;
+    }
+    save({ control });
     sendMeta(0);
     broadcastStatus();
   });
@@ -501,7 +528,18 @@ async function host(path) {
   function incoming(n, buf) {
     let e;
     try { e = JSON.parse(open(buf).toString()); } catch { return; }   // not sealed with our key
-    const g = guests.get(n);
+    let g = guests.get(n);
+    if (!g && staleGuests.has(n)) {
+      staleGuests.delete(n);
+      const before = guests.size;
+      g = { pc: null, dc: null, video: null, audio: null, bye: false, at: Date.now() };
+      guests.set(n, g);
+      viewersChanged(before, guests.size, false);
+      sendMeta(n);
+      broadcastStatus();
+      keepCast();
+      wake();
+    }
     if (g) g.at = Date.now();
     if (e.t === "ack") { acked = Math.max(acked, Math.min(seq, Number(e.n) || 0)); return wake(); }
     if (e.t === "full") { needFull = true; acked = seq; return wake(); }
@@ -537,15 +575,18 @@ async function host(path) {
       let explicitBye = false;
       const joined = [];
       for (const [n, g] of guests) if (!now.has(n)) { if (g.bye) explicitBye = true; drop(g); guests.delete(n); }
-      for (const n of now) if (!guests.has(n)) {
+      for (const n of [...staleGuests]) if (!now.has(n)) staleGuests.delete(n);
+      for (const n of now) if (!guests.has(n) && !staleGuests.has(n)) {
         guests.set(n, { pc: null, dc: null, video: null, audio: null, bye: false, at: Date.now() });
         joined.push(n);
+      }
+      if (guests.size !== before) { viewersChanged(before, guests.size, explicitBye); broadcastStatus(); }
+      else if (joined.length) { const st = frame(status()); for (const n of joined) toGuest(n, st); }
+      for (const n of joined) {
         sendMeta(n);
         if (state.stream) { keyFrame(); replay(n); }   // a browser decoding through the relay starts at a key frame
         needFull = true; acked = seq;
       }
-      if (guests.size !== before) { viewersChanged(before, guests.size, explicitBye); broadcastStatus(); }
-      else if (joined.length) { const st = frame(status()); for (const n of joined) toGuest(n, st); }
       keepCast();
       wake();
     };
@@ -558,6 +599,28 @@ async function host(path) {
     };
   };
   connect();
+  // Drop half-open guests whose browser stopped sending 2s keepalive pings (e.g. killed mobile WebView).
+  staleTimer = setInterval(() => {
+    if (over || !guests.size) return;
+    const now = Date.now();
+    const before = guests.size;
+    let explicitBye = false;
+    for (const [n, g] of [...guests]) {
+      if (now - g.at <= GUEST_STALE_MS) continue;
+      log(`browser ${n}: silent for ${Math.round((now - g.at) / 1000)}s, dropping`);
+      if (g.bye) explicitBye = true;
+      drop(g);
+      guests.delete(n);
+      staleGuests.add(n);
+    }
+    if (guests.size !== before) {
+      viewersChanged(before, guests.size, explicitBye);
+      broadcastStatus();
+      keepCast();
+      wake();
+    }
+  }, Math.min(5_000, Math.max(50, Math.floor(GUEST_STALE_MS / 4))));
+  staleTimer.unref?.();
 
   // Pictures of a window of the Mac, for the browsers not getting its video: all of the window once,
   // then only what changed. At most two are on their way at a time: the next waits until a browser

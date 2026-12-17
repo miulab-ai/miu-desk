@@ -260,7 +260,7 @@ class Window {
   // Every action returns a receipt: what was dispatched and how. It does not say what the app did with it.
   // Actions never silently rebind to another window: stale refs/coordinates must not be sent to a different window.
   async #act(action, target, req) {
-    if (ownerHasControl()) throw new DeskError("the owner has control on the hand-off page; wait until they hand control back (reading the screen still works).", "DESK_OWNER_BUSY");
+    if (ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
     await lease();
     try {
       const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
@@ -328,7 +328,7 @@ class Window {
   async menu(path = "") {
     const steps = String(path).split(">").map((s) => s.trim()).filter(Boolean);
     if (!steps.length) return (await desk({ cmd: "menu", app: this.bundle || this.app, path: [], list: true })).text || "";
-    if (steps.length >= 2 && ownerHasControl()) throw new DeskError("the owner has control on the hand-off page; wait until they hand control back (reading the screen still works).", "DESK_OWNER_BUSY");
+    if (steps.length >= 2 && ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
     await lease();
     const res = await desk({ cmd: "menu", app: this.bundle || this.app, path: steps });
     if (res.text !== undefined) return res.text;

@@ -355,6 +355,10 @@ await win.dragAndDrop("@2", [300, 300])`);
       return wait(() => b.pongs.includes(n), 3000);
     };
 
+    // Before any browser opens the link, the agent must NOT be deadlocked with DESK_OWNER_BUSY.
+    r = await script(`const win = await app("Notes")\nawait win.click("@2")`);
+    ok("before any browser opens the hand-off link, agent actions are not blocked by DESK_OWNER_BUSY", r.code === 0, r.out);
+
     const browser = browserAt(id, key);
     await wait(() => browser.head);
     ok("the owner's browser gets the window's picture, and the relay only ever holds it sealed", browser.head?.app === "Notes" && browser.head?.w === 800 && browser.head?.picture === "jpeg-bytes" && !browser.raw.some((x) => x.includes("jpeg-bytes") || x.includes("Notes")), JSON.stringify(browser.head));
@@ -436,14 +440,18 @@ await win.dragAndDrop("@2", [300, 300])`);
       g.close();
       await sleep(260);
       ok("unannounced disconnect (backgrounding for 2FA) does not fire closed right away", !evText().includes("closed"), evText());
-      // 2. Regression: SIGUSR1 re-handoff while closedTimer is pending clears closedTimer so control is NOT revoked.
+      // 2. Regression (BC-225): SIGUSR1 re-handoff while closedTimer is pending (0 guests) clears the
+      // stale timer without firing closed, releases control to agent (no deadlock if owner never opens),
+      // and re-arms grantOnJoin so reconnecting grants owner control immediately.
       await cli(["handoff", "--screen", "re-handoff", "cancels", "timer"], "", env2);
       await sleep(1100);
-      const stillOwned = await script(`const win = await app("Notes")\nawait win.click("@2")`);
-      ok("SIGUSR1 re-handoff clears pending closedTimer and keeps owner control", !evText().includes("closed") && stillOwned.code === 1 && stillOwned.out.includes("DESK_OWNER_BUSY"), `${evText()} | ${stillOwned.out}`);
-      // 3. Reconnect, explicitly send bye and close -> fires closed quickly!
+      const notDeadlocked = await script(`const win = await app("Notes")\nawait win.click("@2")`);
+      ok("SIGUSR1 re-handoff with 0 guests clears pending closedTimer without deadlocking agent", !evText().includes("closed") && notDeadlocked.code === 0, `${evText()} | ${notDeadlocked.out}`);
+      // 3. Reconnect -> grantOnJoin grants owner immediately; explicitly send bye and close -> fires closed quickly!
       g = browserAt(id2, key2);
-      await wait(() => g.status);
+      await wait(() => g.status?.control === "owner");
+      const ownedAgain = await script(`const win = await app("Notes")\nawait win.click("@2")`);
+      ok("reconnecting after SIGUSR1 immediately grants owner control again", ownedAgain.code === 1 && ownedAgain.out.includes("DESK_OWNER_BUSY") && ownedAgain.out.includes("takeback"), ownedAgain.out);
       g.send({ t: "bye" });
       await sync(g);
       g.close();
@@ -452,7 +460,7 @@ await win.dragAndDrop("@2", [300, 300])`);
       await cli(["handoff", "--screen", "close", "test", "2"], "", env2);
       const beforeClosed = evText().split("closed").length - 1;
       g = browserAt(id2, key2);
-      await wait(() => g.status);
+      await wait(() => g.status?.control === "owner");
       g.send({ t: "control", who: "agent" });
       await wait(() => evText().includes("return") && g.status?.control === "agent");
       g.send({ t: "bye" });
@@ -461,6 +469,24 @@ await win.dragAndDrop("@2", [300, 300])`);
       await sleep(240);
       ok("closing the page after already handing control back does not emit a spurious closed", (evText().split("closed").length - 1) === beforeClosed && !evText().includes("idle"), evText());
       await cli(["takeback"], "", env2);
+    }
+
+    // Regression (BC-225): half-open/silent mobile socket (never closes TCP, stops sending 2s pings)
+    // is evicted after MIU_DESK_GUEST_STALE_MS and returns control to agent after GONE_MS.
+    {
+      const ev4 = join(HOME, "events4");
+      const env4 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev4}"`, MIU_DESK_GUEST_STALE_MS: "300", MIU_DESK_GONE_MS: "200" };
+      const evText4 = () => { try { return fs.readFileSync(ev4, "utf8"); } catch { return ""; } };
+      r = await cli(["handoff", "--screen", "stale", "test"], "", env4);
+      const [, id4, k4] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
+      const g4 = browserAt(id4, Buffer.from(k4 || "", "base64url"));
+      await wait(() => g4.status?.control === "owner");
+      // Keep the WebSocket open without sending any keepalive pings: host must drop it as silent and release control.
+      ok("silent half-open guest is evicted and returns control to agent", await wait(() => evText4().includes("closed"), 2500), evText4());
+      const unblocked = await script(`const win = await app("Notes")\nawait win.click("@2")`);
+      ok("agent actions succeed after silent half-open guest is evicted", unblocked.code === 0, unblocked.out);
+      g4.close();
+      await cli(["takeback"], "", env4);
     }
 
     // Post-operation idle auto-return (2 min in prod; 300 ms here): never fires before operating, fires after operating + inactivity, flips control to agent and keeps the page open.
