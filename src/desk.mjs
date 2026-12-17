@@ -21,6 +21,7 @@ import { join, resolve } from "node:path";
 
 import { HOME, RUN, DESK_SOCK, HOLDER, OUT, NAME, chord, readJson, rpc } from "./base.mjs";
 import { ownerHasControl, startHandoff, stopHandoff } from "./handoff.mjs";
+import { isRemote, remoteRpc } from "./remote.mjs";
 export { HOME };
 const BROKER = process.env.MIU_DESK_BROKER || "";
 
@@ -112,9 +113,23 @@ export function findNodes(nodes, sel) {
 }
 
 // ---- the helper -----------------------------------------------------------------------
-const CODES = { not_found: "DESK_NOT_FOUND", no_window: "DESK_NO_WINDOW", timeout: "DESK_TIMEOUT", refused: "DESK_REFUSED", off_limits: "DESK_OFF_LIMITS", password: "DESK_PASSWORD_FIELD" };
+const CODES = {
+  not_found: "DESK_NOT_FOUND",
+  no_window: "DESK_NO_WINDOW",
+  timeout: "DESK_TIMEOUT",
+  refused: "DESK_REFUSED",
+  off_limits: "DESK_OFF_LIMITS",
+  password: "DESK_PASSWORD_FIELD",
+  offline: "DESK_OFFLINE",
+  unauthorized: "DESK_UNAUTHORIZED",
+  unreachable: "DESK_UNREACHABLE",
+  busy: "DESK_BUSY",
+  owner_busy: "DESK_OWNER_BUSY",
+  not_running: "DESK_NOT_RUNNING",
+  bad_request: "DESK_BAD_REQUEST",
+};
 async function desk(req, timeoutMs) {
-  const res = await rpc(DESK_SOCK, req, timeoutMs);
+  const res = isRemote() ? await remoteRpc(req, timeoutMs) : await rpc(DESK_SOCK, req, timeoutMs);
   if (res === null) throw new DeskError(`Miu Desk is not running on this Mac (nothing listens at ${DESK_SOCK}). Install it with desk/install.sh; \`${NAME} status\` says more.`, "DESK_NOT_RUNNING");
   if (!res.ok) throw new DeskError(res.error, CODES[res.code] || "DESK_FAILED");
   return res;
@@ -260,7 +275,7 @@ class Window {
   // Every action returns a receipt: what was dispatched and how. It does not say what the app did with it.
   // Actions never silently rebind to another window: stale refs/coordinates must not be sent to a different window.
   async #act(action, target, req) {
-    if (ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
+    if (!isRemote() && ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
     await lease();
     try {
       const res = await desk({ ...req, window: this.windowId, ...(this.#background ? { background: true } : {}) });
@@ -328,7 +343,7 @@ class Window {
   async menu(path = "") {
     const steps = String(path).split(">").map((s) => s.trim()).filter(Boolean);
     if (!steps.length) return (await desk({ cmd: "menu", app: this.bundle || this.app, path: [], list: true })).text || "";
-    if (steps.length >= 2 && ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
+    if (steps.length >= 2 && !isRemote() && ownerHasControl()) throw new DeskError(`the owner has control on the hand-off page; wait until they hand control back, or call takeBack() / \`${NAME} takeback\` if they already left or asked you to end the link (reading the screen still works).`, "DESK_OWNER_BUSY");
     await lease();
     const res = await desk({ cmd: "menu", app: this.bundle || this.app, path: steps });
     if (res.text !== undefined) return res.text;
@@ -347,12 +362,24 @@ class Window {
    */
   async handOff(reason = "") {
     await this.#rebind();
+    if (isRemote()) {
+      const r = await desk({ cmd: "handoff_start", mode: "window", windowId: this.windowId, app: this.app, reason }, 30_000);
+      return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true };
+    }
     await desk({ cmd: "activate", window: this.windowId });
     const link = await startHandoff({ window: this.windowId, app: this.app, reason });
     return { handedOff: `${this.app}, window ${this.windowId}`, url: link?.url ?? null, again: link?.again === true };
   }
   /** End the hand-off. Returns { ownerOperated }: whether the owner touched or typed on the link at all. */
-  async takeBack() { const h = await stopHandoff(); this.#nodes = null; return { ownerOperated: h?.operated === true, hadLink: !!h }; }
+  async takeBack(message) {
+    this.#nodes = null;
+    if (isRemote()) {
+      const r = await desk({ cmd: "handoff_stop", ...(message ? { message } : {}) }, 15_000);
+      return { ownerOperated: r.ownerOperated === true, hadLink: r.hadLink === true };
+    }
+    const h = await stopHandoff(message);
+    return { ownerOperated: h?.operated === true, hadLink: !!h };
+  }
 }
 
 // ---- what a script sees ---------------------------------------------------------------
@@ -372,6 +399,10 @@ export async function app(name, { window, launch = true } = {}) {
  */
 export async function handOff(name, reason = "", { window, launch = true } = {}) {
   await lease();
+  if (isRemote()) {
+    const r = await desk({ cmd: "handoff_start", mode: "window", app: name, window, launch, reason }, 30_000);
+    return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true };
+  }
   const info = await desk({ cmd: "open", app: name, launch, owner: true }, 30_000);
   if (!info.windows.length) throw new DeskError(`${info.name} is running but shows no window to hand off.`, "DESK_NO_WINDOW");
   const win = window === undefined ? info.windows[0]
@@ -391,6 +422,11 @@ export async function handOffLast(reason = "") {
 /** Give the whole main display to the owner: every app on it, the apps closed to agents included. With `front` (an app name/bundle id, or `true` for the window this holder last worked in), brings that window to the front first when it is open; if bringing it to the front fails, the whole-screen hand-off still proceeds and `frontError` explains why. Returns { handedOff, url, again, frontError? }. */
 export async function handOffScreen(reason = "", { front } = {}) {
   await lease();
+  if (isRemote()) {
+    const frontTarget = front === true ? (memory.last || { missing: true }) : front;
+    const r = await desk({ cmd: "handoff_start", mode: "screen", ...(frontTarget ? { front: frontTarget } : {}), reason }, 30_000);
+    return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true, ...(r.frontError ? { frontError: r.frontError } : {}) };
+  }
   let frontApp = "", frontError = "";
   if (front) {
     try {
@@ -420,7 +456,14 @@ export async function handOffScreen(reason = "", { front } = {}) {
   };
 }
 /** End the hand-off in progress. Returns { ownerOperated }: whether the owner touched or typed on the link at all. */
-export async function takeBack() { const h = await stopHandoff(); return { ownerOperated: h?.operated === true, hadLink: !!h }; }
+export async function takeBack(message) {
+  if (isRemote()) {
+    const r = await desk({ cmd: "handoff_stop", ...(message ? { message } : {}) }, 15_000);
+    return { ownerOperated: r.ownerOperated === true, hadLink: r.hadLink === true };
+  }
+  const h = await stopHandoff(message);
+  return { ownerOperated: h?.operated === true, hadLink: !!h };
+}
 /**
  * Record a window, or the whole main display ("screen"), to an .mp4 until stopRecording(). `target`: an app name
  * or bundle id (its front window), a Window from app(), or "screen". Does not need the screen lease: it only watches.
@@ -447,13 +490,20 @@ export async function recordings() { return (await desk({ cmd: "record", action:
 export async function apps() { return (await desk({ cmd: "apps" })).text; }
 /** Whether the helper runs and has its grants. */
 export async function status() {
+  if (isRemote()) {
+    const d = await remoteRpc({ cmd: "status" }, 15_000);
+    return d?.ok
+      ? `Miu Desk running (remote) · display ${d.display} · accessibility ${d.accessibility ? "granted" : "NOT granted"} · screen recording ${d.screenRecording ? "granted" : "NOT granted"}`
+      : `Miu Desk remote is not ready (${d?.error || "offline"})`;
+  }
   const d = await rpc(DESK_SOCK, { cmd: "status" });
   return d?.ok ? `Miu Desk running · display ${d.display} · accessibility ${d.accessibility ? "granted" : "NOT granted"} · screen recording ${d.screenRecording ? "granted" : "NOT granted"}` : `Miu Desk is not running (${DESK_SOCK})`;
 }
 /** Let other tasks use the screen, end a hand-off in progress, forget what this task has seen. */
 export async function finish() {
   if (BROKER) await rpc(BROKER, { op: "release", device: "screen", holder: HOLDER });
-  await stopHandoff();
+  if (isRemote()) { try { await takeBack(); } catch {} }
+  else await stopHandoff();
   leased = false;
   try { fs.rmSync(stateFile, { force: true }); } catch {}
   return "finished: the screen is released";

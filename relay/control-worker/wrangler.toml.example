@@ -1,0 +1,21 @@
+name = "miu-desk-control-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+routes = [
+  { pattern = "desk.miulab.ai", custom_domain = true }
+]
+
+[[durable_objects.bindings]]
+name = "DESK"
+class_name = "Desk"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Desk"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "miu-desk-relay"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"

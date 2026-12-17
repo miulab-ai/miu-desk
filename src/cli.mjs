@@ -1,7 +1,7 @@
 // `miu-desk`: the command an agent runs from its shell.
 import fs from "node:fs";
 import { NAME, named } from "./base.mjs";
-import { HOME, apps, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording } from "./desk.mjs";
+import { HOME, apps, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording, takeBack } from "./desk.mjs";
 
 const USAGE = `miu-desk <command>
 
@@ -25,6 +25,10 @@ const USAGE = `miu-desk <command>
   record list              the recordings running now
   status                   whether the helper runs and has its grants
   apps                     running apps and their windows
+  agent setup [--relay u] [--name n] [--rotate]
+                           register this computer with a control relay and generate a local E2EE deskToken
+  agent [start]            run the outbound encrypted control agent so remote Miu can operate this computer
+  agent status             show local remote-agent registration (without printing secrets)
   done                     let other tasks use the screen
 
 home: ${HOME}  (MIU_DESK_HOME)`;
@@ -94,7 +98,7 @@ else if (cmd === "nodejs") {
     return { handedOff: rest[2] || "手机", url: link?.url ?? null, again: link?.again === true };
   });
   else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
-} else if (cmd === "takeback") await run(async () => { const { stopHandoff } = await import("./handoff.mjs"); const h = await stopHandoff(rest.join(" ") || undefined); return { ownerOperated: h?.operated === true, hadLink: !!h }; });
+} else if (cmd === "takeback") await run(async () => takeBack(rest.join(" ") || undefined));
 else if (cmd === "record") {
   const [action, ...rargs] = rest;
   if (action === "start") {
@@ -124,6 +128,54 @@ else if (cmd === "record") {
   } else if (action === "stop") await run(async () => stopRecording(rargs[0]));
   else if (action === "list") await run(recordings);
   else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list`);
+}
+else if (cmd === "agent") {
+  const [sub = "start", ...aargs] = rest;
+  const flagVal = (name) => {
+    const i = aargs.indexOf(name);
+    if (i < 0) return undefined;
+    if (i + 1 >= aargs.length) bad(`${NAME} agent ${sub}: ${name} requires a value`);
+    return aargs[i + 1];
+  };
+  if (sub === "setup") {
+    await run(async () => {
+      const { registerDevice } = await import("./agent.mjs");
+      const saved = await registerDevice({
+        relay: flagVal("--relay"),
+        name: flagVal("--name"),
+        rotateToken: aargs.includes("--rotate"),
+      });
+      return { deviceId: saved.deviceId, deskUrl: saved.deskUrl, deskToken: saved.deskToken, relay: saved.relay, name: saved.name };
+    });
+  } else if (sub === "status") {
+    await run(async () => {
+      const { loadRemoteState } = await import("./agent.mjs");
+      const s = loadRemoteState();
+      if (!s) return "Miu Desk remote agent is not set up (run `miu-desk agent setup`)";
+      return { deviceId: s.deviceId, deskUrl: s.deskUrl, relay: s.relay, name: s.name, hasToken: Boolean(s.deskToken), updatedAt: s.updatedAt };
+    });
+  } else if (sub === "start") {
+    await run(async () => {
+      const { loadRemoteState, startAgent } = await import("./agent.mjs");
+      const s = loadRemoteState();
+      if (!s) throw new Error(`remote agent is not set up; run \`${NAME} agent setup\` first`);
+      const agent = startAgent({
+        relay: flagVal("--relay") || s.relay,
+        deviceId: s.deviceId,
+        deviceKey: s.deviceKey,
+        deskToken: s.deskToken,
+        cloudApi: flagVal("--cloud-api") || process.env.MIU_CLOUD_API || s.cloudApi || "",
+        cloudToken: flagVal("--cloud-token") || process.env.MIU_CLOUD_TOKEN || s.cloudToken || "",
+      });
+      await new Promise((resolve) => {
+        const stop = async () => { await agent.stop(); resolve(); };
+        process.once("SIGINT", stop);
+        process.once("SIGTERM", stop);
+      });
+    });
+  } else {
+    bad(`usage: ${NAME} agent setup [--relay <url>] [--name <name>] [--rotate] | agent start | agent status`);
+  }
 }
 else if (cmd === "status") await run(status);
 else if (cmd === "apps") await run(apps);

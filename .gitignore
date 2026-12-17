@@ -1,3 +1,5 @@
 node_modules/
 .DS_Store
 *.log
+relay/control-worker/wrangler.toml
+relay/control-worker/.wrangler/
