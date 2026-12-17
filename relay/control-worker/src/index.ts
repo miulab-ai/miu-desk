@@ -291,15 +291,19 @@ export class Desk implements DurableObject {
       let first: { deviceKey?: string };
       try { first = JSON.parse(message); } catch { this.retire(ws, 4003, "bad auth frame"); return; }
       const given = String(first?.deviceKey ?? "");
-      if (!given || !timingSafeEqual(await sha256(given), m.keyHash)) {
+      const givenHash = given ? await sha256(given) : "";
+      // Re-check after the async hash: /kick, alarm, or a newer connection may have retired `ws` while awaiting.
+      const current = this.meta(ws);
+      if (!this.isOpen(ws) || current.authed || current.keyHash !== m.keyHash) return;
+      if (!given || !timingSafeEqual(givenHash, m.keyHash)) {
         this.retire(ws, 4003, "device key mismatch");
         return;
       }
       this.replaceOthers(ws);
-      ws.serializeAttachment({ authed: true, colo: m.colo } satisfies WsAttachment);
+      ws.serializeAttachment({ authed: true, colo: current.colo } satisfies WsAttachment);
       try { ws.send(JSON.stringify({ authed: true })); } catch { /* closing */ }
       this.state.waitUntil(Promise.all([
-        this.state.storage.put("desk_colo", String(m.colo ?? "")),
+        this.state.storage.put("desk_colo", String(current.colo ?? "")),
         this.scheduleAlarm(),
       ]));
       return;
