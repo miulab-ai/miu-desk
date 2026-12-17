@@ -8,10 +8,10 @@ import fs from "node:fs";
 import { dirname } from "node:path";
 import { deriveKey, openReply, sealRequest } from "./seal.mjs";
 
-// Only retry read-only commands on transient relay disconnects (502/503/504) or transport errors.
-// Mutating commands (click, type, key, drag, handoff, etc.) are NEVER silently retried on
-// 502/504/timeout because the action may already have landed on the remote computer.
-const READ_RETRY_HTTP = new Set([502, 503, 504]);
+// Only retry read-only commands on transient relay disconnects (502/503) or non-timeout transport
+// errors. HTTP 504 (130 s relay timeout) and client timeouts are never silently retried, and
+// mutating commands (click, type, key, drag, handoff, etc.) are never silently retried at all.
+const READ_RETRY_HTTP = new Set([502, 503]);
 const RETRIES = 1;
 
 function isReadOnly(req) {

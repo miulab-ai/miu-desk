@@ -211,30 +211,40 @@ try {
       assert.ok(Date.now() - t0 < 3_000, "replaced connection should fail pending RPC immediately, not hang");
       releaseSlow?.();
 
-      // Verify remoteRpc does NOT silently retry a mutating click on HTTP 502
-      let mutatingHits = 0;
-      const fail502Server = http.createServer((_req, res) => {
-        mutatingHits++;
-        res.writeHead(502, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "disconnected" }));
+      // Verify remoteRpc does NOT silently retry mutating click on 502 OR read-only status on 504
+      let failHits = 0;
+      let nextStatus = 502;
+      const failServer = http.createServer((_req, res) => {
+        failHits++;
+        res.writeHead(nextStatus, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "transient" }));
       });
       try {
-        await new Promise((r) => fail502Server.listen(0, "127.0.0.1", r));
+        await new Promise((r) => failServer.listen(0, "127.0.0.1", r));
         const { remoteRpc } = await import("../src/remote.mjs");
         const prevUrl = process.env.MIU_DESK_URL;
         const prevTok = process.env.MIU_DESK_TOKEN;
-        process.env.MIU_DESK_URL = `http://127.0.0.1:${fail502Server.address().port}/d/test/rpc`;
+        process.env.MIU_DESK_URL = `http://127.0.0.1:${failServer.address().port}/d/test/rpc`;
         process.env.MIU_DESK_TOKEN = reg.deskToken;
         try {
-          const r = await remoteRpc({ cmd: "click", window: 1, index: 1 });
-          assert.equal(r.ok, false);
-          assert.equal(mutatingHits, 1, "mutating click must NOT be retried on 502");
+          nextStatus = 502;
+          failHits = 0;
+          const r1 = await remoteRpc({ cmd: "click", window: 1, index: 1 });
+          assert.equal(r1.ok, false);
+          assert.equal(failHits, 1, "mutating click must NOT be retried on 502");
+
+          nextStatus = 504;
+          failHits = 0;
+          const r2 = await remoteRpc({ cmd: "status" });
+          assert.equal(r2.ok, false);
+          assert.equal(r2.code, "timeout");
+          assert.equal(failHits, 1, "read-only status must NOT be retried on 504");
         } finally {
           if (prevUrl === undefined) delete process.env.MIU_DESK_URL; else process.env.MIU_DESK_URL = prevUrl;
           if (prevTok === undefined) delete process.env.MIU_DESK_TOKEN; else process.env.MIU_DESK_TOKEN = prevTok;
         }
       } finally {
-        fail502Server.close();
+        failServer.close();
       }
     } finally {
       await badAgent?.stop();

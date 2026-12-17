@@ -147,8 +147,7 @@ export class Desk implements DurableObject {
       case "/rpc": return this.forward(request);
       case "/kick":
         for (const ws of this.state.getWebSockets()) {
-          this.failFor(ws, "device key changed");
-          try { ws.close(4001, "device key changed"); } catch { /* closing */ }
+          this.retire(ws, 4001, "device key changed");
         }
         return new Response(null, { status: 204 });
     }
@@ -159,14 +158,25 @@ export class Desk implements DurableObject {
     return (ws.deserializeAttachment() as WsAttachment | null) ?? { authed: false };
   }
 
+  private isOpen(ws: WebSocket): boolean {
+    return ws.readyState === 1;
+  }
+
+  private retire(ws: WebSocket, code: number, reason: string) {
+    try { ws.serializeAttachment({ authed: false } satisfies WsAttachment); } catch { /* closing */ }
+    this.failFor(ws, reason);
+    try { ws.close(code, reason); } catch { /* closing */ }
+  }
+
   private authedSockets(): WebSocket[] {
-    return this.state.getWebSockets().filter((ws) => this.meta(ws).authed === true);
+    return this.state.getWebSockets().filter((ws) => this.isOpen(ws) && this.meta(ws).authed === true);
   }
 
   private scheduleAlarm(): Promise<void> {
     const now = Date.now();
     let next = Infinity;
     for (const ws of this.state.getWebSockets()) {
+      if (!this.isOpen(ws)) continue;
       const m = this.meta(ws);
       if (!m.authed && m.authDeadline) next = Math.min(next, m.authDeadline);
       else if (m.authed) next = Math.min(next, now + KEEPALIVE_MS);
@@ -178,8 +188,7 @@ export class Desk implements DurableObject {
   private replaceOthers(keep: WebSocket) {
     for (const old of this.state.getWebSockets()) {
       if (old === keep) continue;
-      this.failFor(old, "replaced by a newer connection");
-      try { old.close(4000, "replaced by a newer connection"); } catch { /* closing */ }
+      this.retire(old, 4000, "replaced by a newer connection");
     }
   }
 
@@ -214,16 +223,16 @@ export class Desk implements DurableObject {
   async alarm(): Promise<void> {
     const now = Date.now();
     for (const ws of this.state.getWebSockets()) {
+      if (!this.isOpen(ws)) continue;
       const m = this.meta(ws);
       if (!m.authed) {
-        if (!m.authDeadline || now >= m.authDeadline) {
-          try { ws.close(4008, "auth timeout"); } catch { /* closing */ }
+        if (m.authDeadline && now >= m.authDeadline) {
+          this.retire(ws, 4008, "auth timeout");
         }
         continue;
       }
       if (this.env.MOVED) {
-        this.failFor(ws, "relay moved");
-        try { ws.close(1012, "moved"); } catch { /* closing */ }
+        this.retire(ws, 1012, "moved");
         continue;
       }
       try { ws.send("k"); } catch { /* closing */ }
@@ -268,7 +277,7 @@ export class Desk implements DurableObject {
     } catch {
       const p = this.pending.get(id);
       if (p) { clearTimeout(p.timer); this.pending.delete(id); }
-      try { socket.close(1011, "gone"); } catch { /* already closed */ }
+      this.retire(socket, 1011, "gone");
       return json(503, { error: "the computer is offline", code: "desk_offline" });
     }
     return answer;
@@ -278,12 +287,12 @@ export class Desk implements DurableObject {
     if (typeof message !== "string") return;
     const m = this.meta(ws);
     if (!m.authed) {
-      if (!m.keyHash) { ws.close(4008, "auth state missing"); return; }
+      if (!m.keyHash) { this.retire(ws, 4008, "auth state missing"); return; }
       let first: { deviceKey?: string };
-      try { first = JSON.parse(message); } catch { ws.close(4003, "bad auth frame"); return; }
+      try { first = JSON.parse(message); } catch { this.retire(ws, 4003, "bad auth frame"); return; }
       const given = String(first?.deviceKey ?? "");
       if (!given || !timingSafeEqual(await sha256(given), m.keyHash)) {
-        ws.close(4003, "device key mismatch");
+        this.retire(ws, 4003, "device key mismatch");
         return;
       }
       this.replaceOthers(ws);
@@ -314,11 +323,13 @@ export class Desk implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
+    try { ws.serializeAttachment({ authed: false } satisfies WsAttachment); } catch { /* closing */ }
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, "bye"); } catch { /* closing */ }
     this.failFor(ws, "the computer disconnected");
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
+    try { ws.serializeAttachment({ authed: false } satisfies WsAttachment); } catch { /* closing */ }
     this.failFor(ws, "the computer connection failed");
   }
 
