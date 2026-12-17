@@ -364,6 +364,7 @@ class Window {
     await this.#rebind();
     if (isRemote()) {
       const r = await desk({ cmd: "handoff_start", mode: "window", windowId: this.windowId, app: this.app, reason }, 30_000);
+      memory.remoteHandedOff = true; saveMemory();
       return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true };
     }
     await desk({ cmd: "activate", window: this.windowId });
@@ -375,6 +376,7 @@ class Window {
     this.#nodes = null;
     if (isRemote()) {
       const r = await desk({ cmd: "handoff_stop", ...(message ? { message } : {}) }, 15_000);
+      delete memory.remoteHandedOff; saveMemory();
       return { ownerOperated: r.ownerOperated === true, hadLink: r.hadLink === true };
     }
     const h = await stopHandoff(message);
@@ -401,6 +403,7 @@ export async function handOff(name, reason = "", { window, launch = true } = {})
   await lease();
   if (isRemote()) {
     const r = await desk({ cmd: "handoff_start", mode: "window", app: name, window, launch, reason }, 30_000);
+    memory.remoteHandedOff = true; saveMemory();
     return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true };
   }
   const info = await desk({ cmd: "open", app: name, launch, owner: true }, 30_000);
@@ -425,6 +428,7 @@ export async function handOffScreen(reason = "", { front } = {}) {
   if (isRemote()) {
     const frontTarget = front === true ? (memory.last || { missing: true }) : front;
     const r = await desk({ cmd: "handoff_start", mode: "screen", ...(frontTarget ? { front: frontTarget } : {}), reason }, 30_000);
+    memory.remoteHandedOff = true; saveMemory();
     return { handedOff: r.handedOff, url: r.url ?? null, again: r.again === true, ...(r.frontError ? { frontError: r.frontError } : {}) };
   }
   let frontApp = "", frontError = "";
@@ -459,17 +463,20 @@ export async function handOffScreen(reason = "", { front } = {}) {
 export async function takeBack(message) {
   if (isRemote()) {
     const r = await desk({ cmd: "handoff_stop", ...(message ? { message } : {}) }, 15_000);
+    delete memory.remoteHandedOff; saveMemory();
     return { ownerOperated: r.ownerOperated === true, hadLink: r.hadLink === true };
   }
   const h = await stopHandoff(message);
   return { ownerOperated: h?.operated === true, hadLink: !!h };
 }
+const REMOTE_RECORD_ERR = "recording to a local .mp4 is not supported in remote mode (the video stays on the remote computer and cannot be transferred over the control relay).";
 /**
  * Record a window, or the whole main display ("screen"), to an .mp4 until stopRecording(). `target`: an app name
  * or bundle id (its front window), a Window from app(), or "screen". Does not need the screen lease: it only watches.
- * Returns { id, path, app, width, height }.
+ * Returns { id, path, app, width, height }. Local only (throws DESK_REFUSED in remote mode).
  */
 export async function record(target = "screen", { path, fps = 30, minutes = 30, window, audio = true } = {}) {
+  if (isRemote()) throw new DeskError(REMOTE_RECORD_ERR, "DESK_REFUSED");
   let id = 0, label = "screen";
   if (target && typeof target === "object" && "windowId" in target) { id = target.windowId; label = target.app; }
   else if (target !== "screen" && target !== "--screen") {
@@ -483,9 +490,15 @@ export async function record(target = "screen", { path, fps = 30, minutes = 30, 
   return { id: r.id, path: r.path, app: r.app, title: r.title, width: r.width, height: r.height, audio: r.audio, stopsAfterMinutes: minutes };
 }
 /** Stop one recording (its id) or all; waits until each file is closed. Returns [{ id, path, seconds, bytes, … }]. */
-export async function stopRecording(id) { return (await desk({ cmd: "record", action: "stop", ...(id ? { id } : {}) }, 60_000)).stopped; }
+export async function stopRecording(id) {
+  if (isRemote()) throw new DeskError(REMOTE_RECORD_ERR, "DESK_REFUSED");
+  return (await desk({ cmd: "record", action: "stop", ...(id ? { id } : {}) }, 60_000)).stopped;
+}
 /** The recordings running now. */
-export async function recordings() { return (await desk({ cmd: "record", action: "list" })).recordings; }
+export async function recordings() {
+  if (isRemote()) throw new DeskError(REMOTE_RECORD_ERR, "DESK_REFUSED");
+  return (await desk({ cmd: "record", action: "list" })).recordings;
+}
 /** Running apps and their windows, as text. */
 export async function apps() { return (await desk({ cmd: "apps" })).text; }
 /** Whether the helper runs and has its grants. */
@@ -502,8 +515,13 @@ export async function status() {
 /** Let other tasks use the screen, end a hand-off in progress, forget what this task has seen. */
 export async function finish() {
   if (BROKER) await rpc(BROKER, { op: "release", device: "screen", holder: HOLDER });
-  if (isRemote()) { try { await takeBack(); } catch {} }
-  else await stopHandoff();
+  if (isRemote()) {
+    if (memory.remoteHandedOff) {
+      try { await takeBack(); } catch (e) { process.stderr.write(`[miu-desk] remote takeBack during finish failed: ${e?.message || e}\n`); }
+    }
+  } else {
+    await stopHandoff();
+  }
   leased = false;
   try { fs.rmSync(stateFile, { force: true }); } catch {}
   return "finished: the screen is released";
@@ -517,7 +535,7 @@ const HELP = {
   "finish": "await finish(): release the screen for other tasks and end a hand-off.",
   "win.info": "await win.info() -> { app, bundle, windowId, title, width, height, elements }",
   "win.snapshot": 'await win.snapshot({ changes?, screenshot? }) -> text. One line per element: `@12 button "Save" [ShowMenu]`: ref, role, "title", (description), ="value", disabled, focused, [actions]. changes: true gives only + new, ~ changed, - gone since the snapshot before. screenshot: true also saves a picture.',
-  "win.screenshot": "await win.screenshot({ path? }) -> the JPEG's path. One image pixel is one unit of win.mouse and of width and height in info().",
+  "win.screenshot": "await win.screenshot({ path? }) -> the JPEG's path. One image pixel is one unit of win.mouse and of width and height in info(). In remote mode (MIU_DESK_URL + MIU_DESK_TOKEN), screenshots over 1.5 MB fail with DESK_NO_SCREENSHOT.",
   "win.click": 'await win.click(selector, { button?: "left" | "right", clickCount?: 1 | 2 | 3 }) -> receipt. An element that can be pressed through accessibility is pressed without the pointer; otherwise the pointer clicks its centre.',
   "win.dblclick": "await win.dblclick(selector)",
   "win.hover": "await win.hover(selector): the pointer is put over the element.",
@@ -536,10 +554,10 @@ const HELP = {
   "win.action": 'await win.action(selector, "ShowMenu"): an action the element lists in [brackets] in the snapshot.',
   "win.windows": "await win.windows() -> the app's windows on screen: [{ id, title, … }].",
   "win.handOff": "await win.handOff(reason) -> { handedOff, url, again }. The window comes to the front of the Mac's screen; url is a link that shows it in the owner's browser and passes their input to it (any number of opens, on any device, until takeBack() or the task ends; again: true when this window was already handed off and the same link comes back), or null when no relay is configured. Any window of this Mac can be handed off, a browser's included.",
-  "win.takeBack": "await win.takeBack() -> { ownerOperated }: ends the link.",
-  "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, again }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack() ends it.',
-  "handOffScreen": 'await handOffScreen(reason, { front? }) -> { handedOff, url, again, frontError? }. Gives the whole main display to the owner: every app on it, pop-ups, and system dialogs. `front` (an app name/bundle id, or `true` for the last window) brings that window to the front first if open; if that fails, `frontError` says why. await takeBack() ends it.',
-  "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window?, audio?: true }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). Sound is what the Mac plays (for a window: that app\'s sound); audio: false leaves it out. A window\'s recording shows that app\'s windows only. Without path the file goes to the work folder. It stops by itself after `minutes`. Scripts may end while it runs.',
+  "win.takeBack": "await win.takeBack(message?) -> { ownerOperated, hadLink }: ends the link (optional message shown on open pages).",
+  "handOff": 'await handOff(name, reason, { window? }) -> { handedOff, url, again }. Gives a window of any app to the owner, the apps app() refuses included ("Terminal", "System Settings"): they see and operate it through the link, the script does not. await takeBack(message?) ends it.',
+  "handOffScreen": 'await handOffScreen(reason, { front? }) -> { handedOff, url, again, frontError? }. Gives the whole main display to the owner: every app on it, pop-ups, and system dialogs. `front` (an app name/bundle id, or `true` for the last window) brings that window to the front first if open; if that fails, `frontError` says why. await takeBack(message?) ends it.',
+  "record": 'await record(target, { path?, fps?: 30, minutes?: 30, window?, audio?: true }) -> { id, path, … }. Records to an .mp4 until stopRecording(); target is an app name, a Window from app(), or "screen" (the whole main display). Sound is what the Mac plays (for a window: that app\'s sound); audio: false leaves it out. Local only (throws DESK_REFUSED in remote mode).',
   "stopRecording": "await stopRecording(id?) -> [{ id, path, seconds, bytes }]: stops that recording, or all, and waits until the file is closed. await recordings() lists the running ones.",
   "selectors": 'A ref from the latest snapshot: "@12" or "ref=12". text=Save (contains, any case), text="Save" (exact). role=button[name="Save"] (also written loc=role:button[name=\'Save\']); roles are those in the snapshot, plus input, field, link, tab, toggle, menu, row for their kinds. Any of them may end in " >> nth=N". A selector must match one element; when it matches several the error lists them.',
 };

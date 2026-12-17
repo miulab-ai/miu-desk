@@ -1,7 +1,8 @@
 // `miu-desk`: the command an agent runs from its shell.
 import fs from "node:fs";
 import { NAME, named } from "./base.mjs";
-import { HOME, apps, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording, takeBack } from "./desk.mjs";
+import { HOME, apps, DeskError, finish, handOff, handOffLast, handOffScreen, record, recordings, runScript, status, stopRecording, takeBack } from "./desk.mjs";
+import { isRemote } from "./remote.mjs";
 
 const USAGE = `miu-desk <command>
 
@@ -27,7 +28,8 @@ const USAGE = `miu-desk <command>
   apps                     running apps and their windows
   agent setup [--relay u] [--name n] [--rotate]
                            register this computer with a control relay and generate a local E2EE deskToken
-  agent [start]            run the outbound encrypted control agent so remote Miu can operate this computer
+  agent [start] [--relay u] [--cloud-api u] [--cloud-token t]
+                           run the outbound encrypted control agent so remote Miu can operate this computer
   agent status             show local remote-agent registration (without printing secrets)
   done                     let other tasks use the screen
 
@@ -75,7 +77,7 @@ else if (cmd === "nodejs") {
     setTimeout(() => process.exit(1), 50).unref();
   }
 } else if (cmd === "handoff") {
-  if (!rest[0]) bad(`usage: ${NAME} handoff <app> [reason] | handoff --last [reason] | handoff --screen [--front <app>|--front-last] [reason]`);
+  if (!rest[0]) bad(`usage: ${NAME} handoff <app> [reason] | handoff --last [reason] | handoff --screen [--front <app>|--front-last] [reason] | handoff --stream <host:port> [name] [reason]`);
   if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
   else if (rest[0] === "--screen") {
     let front, frontLast = false;
@@ -92,6 +94,7 @@ else if (cmd === "nodejs") {
     }
     await run(async () => handOffScreen(rest.slice(i).join(" "), { front: front || frontLast || undefined }));
   } else if (rest[0] === "--stream") await run(async () => {
+    if (isRemote()) throw new DeskError("handoff --stream requires a local adb/cast socket and is not supported in remote mode", "DESK_REFUSED");
     if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error(`usage: ${NAME} handoff --stream <host:port> [name] [reason]`);
     const { startHandoff } = await import("./handoff.mjs");
     const link = await startHandoff({ stream: rest[1], app: rest[2] || "手机", reason: rest.slice(3).join(" ") });
@@ -167,14 +170,16 @@ else if (cmd === "agent") {
         cloudApi: flagVal("--cloud-api") || process.env.MIU_CLOUD_API || s.cloudApi || "",
         cloudToken: flagVal("--cloud-token") || process.env.MIU_CLOUD_TOKEN || s.cloudToken || "",
       });
-      await new Promise((resolve) => {
-        const stop = async () => { await agent.stop(); resolve(); };
-        process.once("SIGINT", stop);
-        process.once("SIGTERM", stop);
-      });
+      const onSig = async () => { await agent.stop(); };
+      process.once("SIGINT", onSig);
+      process.once("SIGTERM", onSig);
+      const exit = await agent.done;
+      process.off("SIGINT", onSig);
+      process.off("SIGTERM", onSig);
+      if (exit?.permanent) process.exitCode = 1;
     });
   } else {
-    bad(`usage: ${NAME} agent setup [--relay <url>] [--name <name>] [--rotate] | agent start | agent status`);
+    bad(`usage: ${NAME} agent setup [--relay <url>] [--name <name>] [--rotate] | agent start [--relay <url>] [--cloud-api <url>] [--cloud-token <token>] | agent status`);
   }
 }
 else if (cmd === "status") await run(status);

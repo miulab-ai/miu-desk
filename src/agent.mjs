@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { HOME, RUN, DESK_SOCK, readJson, rpc } from "./base.mjs";
 import { ownerHasControl, startHandoff, stopHandoff } from "./handoff.mjs";
 import { deriveKey, openRequest, sealReply } from "./seal.mjs";
@@ -26,7 +26,7 @@ const PING_MS = 30_000;
 const ALLOWED_CMDS = new Set([
   "status", "apps", "open", "state", "click", "set", "type", "key",
   "scroll", "drag", "mouse", "action", "menu", "activate",
-  "handoff_start", "handoff_stop", "record",
+  "handoff_start", "handoff_stop",
 ]);
 
 const MUTATING_CMDS = new Set([
@@ -40,7 +40,7 @@ export function loadRemoteState(path = REMOTE_FILE()) {
 }
 
 export function saveRemoteState(obj, path = REMOTE_FILE()) {
-  fs.mkdirSync(HOME, { recursive: true });
+  fs.mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + "\n", { mode: 0o600 });
   fs.renameSync(tmp, path);
@@ -177,14 +177,6 @@ export function createDispatcher({
         return res;
       } finally {
         if (tmpShot) { try { fs.rmSync(tmpShot, { force: true }); } catch {} }
-      }
-    }
-
-    if (safe.cmd === "record") {
-      // Remote callers cannot write arbitrary host paths.
-      if (safe.action === "start") {
-        fs.mkdirSync(shotsDir, { recursive: true });
-        safe.path = join(shotsDir, `recording-${crypto.randomUUID()}.mp4`);
       }
     }
 
@@ -338,8 +330,11 @@ export function startAgent({
   let reconnectTimer = null;
   let pingTimer = null;
   let heartbeatTimer = null;
-  let readyResolve;
-  const readyPromise = new Promise((r) => { readyResolve = r; });
+  let readyResolve, readyReject;
+  const readyPromise = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
+  readyPromise.catch(() => {}); // avoid unhandled rejection when caller awaits `done` instead of `ready`
+  let doneResolve;
+  const donePromise = new Promise((resolve) => { doneResolve = resolve; });
 
   async function sendHeartbeat(online) {
     if (!cloudApi || !cloudToken) return;
@@ -352,7 +347,7 @@ export function startAgent({
     }
     try {
       const base = cloudApi.replace(/\/+$/, "");
-      await fetch(`${base}/cloud/devices/heartbeat`, {
+      const res = await fetch(`${base}/cloud/devices/heartbeat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -362,6 +357,10 @@ export function startAgent({
         body: JSON.stringify({ deviceId, kind: "desktop", deskReady }),
         signal: AbortSignal.timeout(10_000),
       });
+      if (!res.ok) {
+        const detail = (await res.text()).slice(0, 160);
+        onLog(`heartbeat rejected (HTTP ${res.status}): ${detail}`);
+      }
     } catch (e) {
       onLog(`heartbeat failed: ${e?.message || e}`);
     }
@@ -381,6 +380,28 @@ export function startAgent({
     reconnectTimer.unref?.();
   }
 
+  function onAuthenticated(sock) {
+    if (stopped || ws !== sock || connected) return;
+    connected = true;
+    backoffMs = 1000;
+    onLog(`authenticated with ${wsEndpoint}`);
+    readyResolve?.();
+    readyResolve = null;
+    readyReject = null;
+    sendHeartbeat(true);
+    clearTimers();
+    pingTimer = setInterval(() => {
+      if (sock.readyState === WebSocket.OPEN) {
+        try { sock.send("ping"); } catch {}
+      }
+    }, PING_MS);
+    pingTimer.unref?.();
+    if (cloudApi && cloudToken) {
+      heartbeatTimer = setInterval(() => sendHeartbeat(true), HEARTBEAT_MS);
+      heartbeatTimer.unref?.();
+    }
+  }
+
   function connect() {
     if (stopped) return;
     const sock = new WebSocket(wsEndpoint);
@@ -389,23 +410,6 @@ export function startAgent({
     sock.addEventListener("open", () => {
       if (stopped || ws !== sock) { sock.close(); return; }
       sock.send(JSON.stringify({ deviceKey }));
-      connected = true;
-      backoffMs = 1000;
-      onLog(`connected to ${wsEndpoint}`);
-      readyResolve?.();
-      readyResolve = null;
-      sendHeartbeat(true);
-      clearTimers();
-      pingTimer = setInterval(() => {
-        if (sock.readyState === WebSocket.OPEN) {
-          try { sock.send("ping"); } catch {}
-        }
-      }, PING_MS);
-      pingTimer.unref?.();
-      if (cloudApi && cloudToken) {
-        heartbeatTimer = setInterval(() => sendHeartbeat(true), HEARTBEAT_MS);
-        heartbeatTimer.unref?.();
-      }
     });
 
     sock.addEventListener("message", async (ev) => {
@@ -417,10 +421,24 @@ export function startAgent({
       }
       let msg;
       try { msg = JSON.parse(raw); } catch { return; }
+      if (msg?.authed === true) {
+        onAuthenticated(sock);
+        return;
+      }
       if (!msg?.id || typeof msg.body !== "string") return;
-      const answer = await dispatcher.handleSealed(msg.body);
-      if (sock.readyState === WebSocket.OPEN) {
-        try { sock.send(JSON.stringify({ id: msg.id, ...answer })); } catch {}
+      if (!connected) onAuthenticated(sock);
+      try {
+        const answer = await dispatcher.handleSealed(msg.body);
+        if (sock.readyState === WebSocket.OPEN) {
+          try { sock.send(JSON.stringify({ id: msg.id, ...answer })); } catch {}
+        }
+      } catch (e) {
+        onLog(`request handler failed: ${e?.message || e}`);
+        if (sock.readyState === WebSocket.OPEN) {
+          try {
+            sock.send(JSON.stringify({ id: msg.id, status: 500, body: JSON.stringify({ error: "agent internal error", code: "failed" }), ms: 0 }));
+          } catch {}
+        }
       }
     });
 
@@ -432,8 +450,13 @@ export function startAgent({
       if (wasConnected) sendHeartbeat(false);
       if (stopped) return;
       if (ev.code === 4001 || ev.code === 4003 || ev.code === 4004) {
-        onLog(`relay closed permanently (${ev.code}: ${ev.reason || "rejected"}); run \`miu-desk agent setup\` again`);
+        const msg = `relay closed permanently (${ev.code}: ${ev.reason || "rejected"}); run \`miu-desk agent setup\` again`;
+        onLog(msg);
         stopped = true;
+        readyReject?.(Object.assign(new Error(msg), { code: ev.code }));
+        readyResolve = null;
+        readyReject = null;
+        doneResolve({ permanent: true, code: ev.code, reason: ev.reason || "rejected" });
         return;
       }
       onLog(`disconnected (${ev.code}${ev.reason ? `: ${ev.reason}` : ""})`);
@@ -449,6 +472,7 @@ export function startAgent({
 
   return {
     ready: readyPromise,
+    done: donePromise,
     isConnected: () => connected,
     async stop() {
       stopped = true;
@@ -460,6 +484,7 @@ export function startAgent({
         try { ws.close(1000, "agent stopped"); } catch {}
         ws = null;
       }
+      doneResolve({ permanent: false, code: 1000, reason: "agent stopped" });
     },
   };
 }

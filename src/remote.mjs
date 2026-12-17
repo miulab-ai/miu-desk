@@ -8,8 +8,19 @@ import fs from "node:fs";
 import { dirname } from "node:path";
 import { deriveKey, openReply, sealRequest } from "./seal.mjs";
 
-const RETRYABLE_HTTP = new Set([502, 503, 504]);
-const RETRIES = 2;
+// Only retry read-only commands on transient relay disconnects (502/503/504) or transport errors.
+// Mutating commands (click, type, key, drag, handoff, etc.) are NEVER silently retried on
+// 502/504/timeout because the action may already have landed on the remote computer.
+const READ_RETRY_HTTP = new Set([502, 503, 504]);
+const RETRIES = 1;
+
+function isReadOnly(req) {
+  if (!req || typeof req !== "object") return false;
+  if (req.cmd === "status" || req.cmd === "apps" || req.cmd === "state") return true;
+  if (req.cmd === "open" && req.launch === false) return true;
+  if (req.cmd === "menu" && (req.list === true || !Array.isArray(req.path) || req.path.length < 2)) return true;
+  return false;
+}
 
 export function remoteConfig() {
   const url = (process.env.MIU_DESK_URL || "").trim();
@@ -74,11 +85,13 @@ function keyFor(token) {
  * sent to the remote computer; instead `wantShot: true` is sent and the returned JPEG bytes are
  * hydrated to `req.shot` locally so `win.screenshot()` works seamlessly inside Linux containers.
  */
-export async function remoteRpc(req, timeoutMs = 60_000, { retries = RETRIES } = {}) {
+export async function remoteRpc(req, timeoutMs = 60_000, { retries } = {}) {
   const cfg = remoteConfig();
   if (!cfg) return null;
   const endpoint = validateUrl(cfg.url);
   const key = keyFor(cfg.token);
+  const readOnly = isReadOnly(req);
+  const maxRetries = retries !== undefined ? retries : (readOnly ? RETRIES : 0);
 
   const localShotPath = req?.cmd === "state" && req.shot ? String(req.shot) : null;
   const wireReq = localShotPath ? { ...req, shot: undefined, wantShot: true } : { ...req };
@@ -102,11 +115,11 @@ export async function remoteRpc(req, timeoutMs = 60_000, { retries = RETRIES } =
         signal: AbortSignal.timeout(Math.max(5_000, timeoutMs + 10_000)),
       });
     } catch (e) {
-      if (attempt < retries) {
+      const isTimeout = e?.name === "TimeoutError" || e?.name === "AbortError";
+      if (!isTimeout && readOnly && attempt < maxRetries) {
         await sleep(500 + 1000 * attempt);
         continue;
       }
-      const isTimeout = e?.name === "TimeoutError" || e?.name === "AbortError";
       return {
         ok: false,
         code: isTimeout ? "timeout" : "unreachable",
@@ -116,7 +129,7 @@ export async function remoteRpc(req, timeoutMs = 60_000, { retries = RETRIES } =
 
     const text = await response.text();
     if (!response.ok) {
-      if (RETRYABLE_HTTP.has(response.status) && attempt < retries) {
+      if (readOnly && READ_RETRY_HTTP.has(response.status) && attempt < maxRetries) {
         await sleep(500 + 1000 * attempt);
         continue;
       }

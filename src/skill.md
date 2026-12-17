@@ -104,7 +104,7 @@ The two ways mix: a point `[x, y]` is accepted wherever `click()` and `dragAndDr
 ```js
 const { url } = await win.handOff("log in to the bank");
 // … the owner does their part …
-const { ownerOperated } = await win.takeBack();
+const { ownerOperated } = await win.takeBack("Done"); // optional message shown on open pages
 ```
 
 `handOff()` brings the window to the front of the Mac's screen and returns a link. Opened in the
@@ -119,8 +119,8 @@ control back, took control, idle for 2 minutes after operating, closed it) is to
 `DESK_OWNER_BUSY` (reading still works). `url` is `null` when no relay is configured. What the owner
 types is not returned or logged. Any window of this Mac can be handed off, a browser's included. For an app that `app()`
 refuses (a terminal, System Settings), `await handOff("Terminal", "run the sudo command")` gives its
-window to the owner without the script seeing or operating it; `await takeBack()` ends it.
-`miu-desk handoff "ego lite" "log in"` and `miu-desk takeback` do the same from the shell.
+window to the owner without the script seeing or operating it; `await takeBack(message?)` ends it.
+`miu-desk handoff "ego lite" "log in"` and `miu-desk takeback [message]` do the same from the shell.
 
 `await handOffScreen(reason, { front? })` (`miu-desk handoff --screen [--front <app>|--front-last] [reason]`)
 gives the owner the whole main display: every app on it, pop-up windows, the Dock, the menu bar, and
@@ -141,7 +141,16 @@ The video is an .mp4 with the sound the Mac plays (a window's recording: that ap
 and a script may end while it records (`miu-desk record stop` ends it later). A window's recording
 shows only that app's windows. Without `path` the file goes to the work folder. It stops by itself
 after `minutes` (30). From the shell: `miu-desk record start <app|--screen> [file.mp4]`,
-`miu-desk record stop [id]`, `miu-desk record list`.
+`miu-desk record stop [id]`, `miu-desk record list`. Recording is local-only: in remote mode (`MIU_DESK_URL` + `MIU_DESK_TOKEN`) it throws `DESK_REFUSED`.
+
+## Remote mode
+
+When `MIU_DESK_URL` and `MIU_DESK_TOKEN` are set, scripts run over an end-to-end encrypted (`e1.`)
+control relay to the owner's computer without needing a local helper socket. Screenshots are
+transferred inline and saved to the local path (images larger than 1.5 MB fail with
+`DESK_NO_SCREENSHOT`). `handOff()` / `handOffScreen()` / `takeBack()` bridge to the remote computer;
+`record()` and `handoff --stream` are local-only (`DESK_REFUSED`). Mutating actions are not
+silently retried on `502`/`504`/timeout.
 
 ## What is refused
 
@@ -157,5 +166,6 @@ A failed call throws a `DeskError`; an uncaught one ends the script and prints `
 The message says what the situation is and what can be done. Codes: `DESK_NOT_FOUND`,
 `DESK_AMBIGUOUS`, `DESK_NOT_ACTIONABLE`, `DESK_WAIT_TIMEOUT`, `DESK_NO_WINDOW`, `DESK_WINDOW_CLOSED`, `DESK_NO_TREE`,
 `DESK_NO_SCREENSHOT`, `DESK_BUSY`, `DESK_OWNER_BUSY`, `DESK_OFF_LIMITS`, `DESK_PASSWORD_FIELD`,
-`DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`,
+`DESK_BAD_SELECTOR`, `DESK_BAD_REQUEST`, `DESK_SCRIPT_TIMEOUT`, `DESK_TIMEOUT`, `DESK_REFUSED`,
+`DESK_OFFLINE`, `DESK_UNAUTHORIZED`, `DESK_UNREACHABLE`,
 `DESK_NOT_RUNNING`, `DESK_FAILED` (anything else the helper itself refused, in its words).

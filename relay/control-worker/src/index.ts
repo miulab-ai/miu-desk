@@ -11,8 +11,14 @@
  *
  *   POST   /api/desks             {name, hardware} -> {deviceId, deviceKey, deskUrl}
  *   WSS    /d/<deviceId>/connect  desktop agent; auth via `X-Device-Key` header OR first JSON
- *                                 text frame `{"deviceKey": "..."}` (for Node 22 built-in WebSocket)
+ *                                 text frame `{"deviceKey": "..."}` (replies `{"authed":true}`)
  *   POST   /d/<deviceId>/rpc      remote client, `Content-Type: text/plain`, body `e1.<ciphertext>`
+ *
+ * Close codes:
+ *   4000 replaced by a newer connection
+ *   4001 device key changed (permanent; agent stops)
+ *   4003 device key mismatch / unauthorized (permanent; agent stops)
+ *   4008 auth timeout (transient; agent may reconnect)
  */
 
 export interface Env {
@@ -83,7 +89,6 @@ async function registerDesk(request: Request, env: Env, url: URL): Promise<Respo
 }
 
 async function routeDevice(request: Request, env: Env, id: string, kind: "connect" | "rpc"): Promise<Response> {
-  const desk = env.DESK.get(env.DESK.idFromName(id));
   if (env.MOVED && kind === "connect") {
     return json(503, { error: "this relay has moved", code: "moved" });
   }
@@ -96,6 +101,7 @@ async function routeDevice(request: Request, env: Env, id: string, kind: "connec
       return json(403, { error: "device key mismatch", code: "unauthorized" });
     }
     await env.DB.prepare("UPDATE desks SET last_seen_at = ? WHERE id = ?").bind(Date.now(), id).run();
+    const desk = env.DESK.get(env.DESK.idFromName(id));
     const attach = new Request("https://relay/connect", request);
     attach.headers.set("X-Desk-Key-Hash", row.key_hash);
     attach.headers.set("X-Desk-PreAuthed", preAuthed ? "1" : "0");
@@ -109,6 +115,11 @@ async function routeDevice(request: Request, env: Env, id: string, kind: "connec
   if (body.length > MAX_BODY) return json(413, { error: "request too large", code: "too_large" });
   if (!body.startsWith("e1.")) return json(400, { error: "encrypted e1. payload required", code: "bad_request" });
 
+  // Verify the device exists before instantiating a Durable Object.
+  const exists = await env.DB.prepare("SELECT 1 AS ok FROM desks WHERE id = ?").bind(id).first<{ ok: number }>();
+  if (!exists) return json(404, { error: "unknown device", code: "not_found" });
+
+  const desk = env.DESK.get(env.DESK.idFromName(id));
   const forwarded = new Request("https://relay/rpc", { method: "POST", body });
   const answer = await desk.fetch(forwarded);
   const inside = answer.headers.get("Server-Timing");
@@ -120,11 +131,11 @@ async function routeDevice(request: Request, env: Env, id: string, kind: "connec
   return traced;
 }
 
-type Pending = { resolve: (r: Response) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = { resolve: (r: Response) => void; timer: ReturnType<typeof setTimeout>; ws: WebSocket };
+type WsAttachment = { authed: boolean; keyHash?: string; authDeadline?: number; colo?: string };
 
 export class Desk implements DurableObject {
   private pending = new Map<string, Pending>();
-  private unauthed = new WeakMap<WebSocket, { keyHash: string; timer: ReturnType<typeof setTimeout> }>();
 
   constructor(private state: DurableObjectState, private env: Env) {
     state.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
@@ -135,52 +146,89 @@ export class Desk implements DurableObject {
       case "/connect": return this.attach(request);
       case "/rpc": return this.forward(request);
       case "/kick":
-        for (const ws of this.state.getWebSockets()) ws.close(4001, "device key changed");
+        for (const ws of this.state.getWebSockets()) {
+          this.failFor(ws, "device key changed");
+          try { ws.close(4001, "device key changed"); } catch { /* closing */ }
+        }
         return new Response(null, { status: 204 });
     }
     return new Response("not found", { status: 404 });
   }
 
+  private meta(ws: WebSocket): WsAttachment {
+    return (ws.deserializeAttachment() as WsAttachment | null) ?? { authed: false };
+  }
+
   private authedSockets(): WebSocket[] {
-    return this.state.getWebSockets().filter((ws) => ws.deserializeAttachment()?.authed === true);
+    return this.state.getWebSockets().filter((ws) => this.meta(ws).authed === true);
+  }
+
+  private scheduleAlarm(): Promise<void> {
+    const now = Date.now();
+    let next = Infinity;
+    for (const ws of this.state.getWebSockets()) {
+      const m = this.meta(ws);
+      if (!m.authed && m.authDeadline) next = Math.min(next, m.authDeadline);
+      else if (m.authed) next = Math.min(next, now + KEEPALIVE_MS);
+    }
+    if (Number.isFinite(next)) return this.state.storage.setAlarm(Math.max(now + 100, next));
+    return Promise.resolve();
+  }
+
+  private replaceOthers(keep: WebSocket) {
+    for (const old of this.state.getWebSockets()) {
+      if (old === keep) continue;
+      this.failFor(old, "replaced by a newer connection");
+      try { old.close(4000, "replaced by a newer connection"); } catch { /* closing */ }
+    }
   }
 
   private attach(request: Request): Response {
     if (request.headers.get("Upgrade") !== "websocket") return new Response("expected websocket", { status: 426 });
     const keyHash = request.headers.get("X-Desk-Key-Hash") ?? "";
     const preAuthed = request.headers.get("X-Desk-PreAuthed") === "1";
+    const colo = request.headers.get("X-Relay-Colo") ?? "";
     const pair = new WebSocketPair();
     const server = pair[1];
     this.state.acceptWebSocket(server);
     if (preAuthed) {
-      for (const old of this.state.getWebSockets()) if (old !== server) old.close(4000, "replaced by a newer connection");
-      server.serializeAttachment({ authed: true });
+      this.replaceOthers(server);
+      server.serializeAttachment({ authed: true, colo } satisfies WsAttachment);
+      try { server.send(JSON.stringify({ authed: true })); } catch { /* closing */ }
       this.state.waitUntil(Promise.all([
-        this.state.storage.put("desk_colo", request.headers.get("X-Relay-Colo") ?? ""),
-        this.state.storage.setAlarm(Date.now() + KEEPALIVE_MS),
+        this.state.storage.put("desk_colo", colo),
+        this.scheduleAlarm(),
       ]));
     } else {
-      server.serializeAttachment({ authed: false, colo: request.headers.get("X-Relay-Colo") ?? "" });
-      const timer = setTimeout(() => {
-        if (this.unauthed.has(server)) {
-          this.unauthed.delete(server);
-          try { server.close(4003, "auth timeout"); } catch { /* closing */ }
-        }
-      }, AUTH_TIMEOUT_MS);
-      this.unauthed.set(server, { keyHash, timer });
+      server.serializeAttachment({
+        authed: false,
+        keyHash,
+        authDeadline: Date.now() + AUTH_TIMEOUT_MS,
+        colo,
+      } satisfies WsAttachment);
+      this.state.waitUntil(this.scheduleAlarm());
     }
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
 
   async alarm(): Promise<void> {
-    const sockets = this.authedSockets();
-    if (sockets.length === 0) return;
-    if (this.env.MOVED) {
-      for (const ws of sockets) { try { ws.close(1012, "moved"); } catch { /* closing */ } }
-      return;
+    const now = Date.now();
+    for (const ws of this.state.getWebSockets()) {
+      const m = this.meta(ws);
+      if (!m.authed) {
+        if (!m.authDeadline || now >= m.authDeadline) {
+          try { ws.close(4008, "auth timeout"); } catch { /* closing */ }
+        }
+        continue;
+      }
+      if (this.env.MOVED) {
+        this.failFor(ws, "relay moved");
+        try { ws.close(1012, "moved"); } catch { /* closing */ }
+        continue;
+      }
+      try { ws.send("k"); } catch { /* closing */ }
     }
-    for (const ws of sockets) { try { ws.send("k"); } catch { /* closing */ } }
-    await this.state.storage.setAlarm(Date.now() + KEEPALIVE_MS);
+    await this.scheduleAlarm();
   }
 
   private async forward(request: Request): Promise<Response> {
@@ -213,7 +261,7 @@ export class Desk implements DurableObject {
         this.pending.delete(id);
         resolve(json(504, { error: "the computer did not answer in time", code: "relay_timeout" }));
       }, REQUEST_TIMEOUT_MS);
-      this.pending.set(id, { resolve, timer });
+      this.pending.set(id, { resolve, timer, ws: socket });
     });
     try {
       socket.send(JSON.stringify({ id, body }));
@@ -228,32 +276,30 @@ export class Desk implements DurableObject {
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
     if (typeof message !== "string") return;
-    const auth = this.unauthed.get(ws);
-    if (auth) {
-      clearTimeout(auth.timer);
-      this.unauthed.delete(ws);
+    const m = this.meta(ws);
+    if (!m.authed) {
+      if (!m.keyHash) { ws.close(4008, "auth state missing"); return; }
       let first: { deviceKey?: string };
       try { first = JSON.parse(message); } catch { ws.close(4003, "bad auth frame"); return; }
       const given = String(first?.deviceKey ?? "");
-      if (!given || !timingSafeEqual(await sha256(given), auth.keyHash)) {
+      if (!given || !timingSafeEqual(await sha256(given), m.keyHash)) {
         ws.close(4003, "device key mismatch");
         return;
       }
-      for (const old of this.state.getWebSockets()) if (old !== ws) old.close(4000, "replaced by a newer connection");
-      const meta = ws.deserializeAttachment() || {};
-      ws.serializeAttachment({ authed: true });
+      this.replaceOthers(ws);
+      ws.serializeAttachment({ authed: true, colo: m.colo } satisfies WsAttachment);
+      try { ws.send(JSON.stringify({ authed: true })); } catch { /* closing */ }
       this.state.waitUntil(Promise.all([
-        this.state.storage.put("desk_colo", String(meta.colo ?? "")),
-        this.state.storage.setAlarm(Date.now() + KEEPALIVE_MS),
+        this.state.storage.put("desk_colo", String(m.colo ?? "")),
+        this.scheduleAlarm(),
       ]));
       return;
     }
 
-    if (ws.deserializeAttachment()?.authed !== true) { ws.close(4003, "unauthorized"); return; }
     let reply: { id?: string; status?: number; body?: string; ms?: number };
     try { reply = JSON.parse(message); } catch { return; }
     const p = reply.id ? this.pending.get(reply.id) : undefined;
-    if (!p) return;
+    if (!p || p.ws !== ws) return;
     this.pending.delete(reply.id!);
     clearTimeout(p.timer);
     const status = reply.status ?? 502;
@@ -268,21 +314,17 @@ export class Desk implements DurableObject {
   }
 
   async webSocketClose(ws: WebSocket, code: number): Promise<void> {
-    const auth = this.unauthed.get(ws);
-    if (auth) { clearTimeout(auth.timer); this.unauthed.delete(ws); }
     try { ws.close(code === 1005 || code === 1006 ? 1000 : code, "bye"); } catch { /* closing */ }
-    this.failAll("the computer disconnected");
+    this.failFor(ws, "the computer disconnected");
   }
 
   async webSocketError(ws: WebSocket): Promise<void> {
-    const auth = this.unauthed.get(ws);
-    if (auth) { clearTimeout(auth.timer); this.unauthed.delete(ws); }
-    this.failAll("the computer connection failed");
+    this.failFor(ws, "the computer connection failed");
   }
 
-  private failAll(reason: string) {
-    if (this.authedSockets().length > 0) return;
+  private failFor(ws: WebSocket, reason: string) {
     for (const [id, p] of this.pending) {
+      if (p.ws !== ws) continue;
       clearTimeout(p.timer);
       p.resolve(json(502, { error: `${reason}; the action may or may not have happened`, code: "disconnected" }));
       this.pending.delete(id);
