@@ -78,8 +78,11 @@ else if (cmd === "nodejs") {
   }
 } else if (cmd === "handoff") {
   if (!rest[0]) bad(`usage: ${NAME} handoff <app> [reason] | handoff --last [reason] | handoff --screen [--front <app>|--front-last] [reason] | handoff --stream <host:port> [name] [reason]`);
-  if (rest[0] === "--last") await run(async () => handOffLast(rest.slice(1).join(" ")));
-  else if (rest[0] === "--screen") {
+  if (rest[0] === "--last") {
+    const unknown = rest.slice(1).find((a) => a.startsWith("-"));
+    if (unknown) bad(`${NAME} handoff --last: unknown option ${unknown}`);
+    await run(async () => handOffLast(rest.slice(1).join(" ")));
+  } else if (rest[0] === "--screen") {
     let front, frontLast = false;
     let i = 1;
     while (i < rest.length) {
@@ -90,19 +93,27 @@ else if (cmd === "nodejs") {
       } else if (rest[i] === "--front-last") {
         frontLast = true;
         i += 1;
+      } else if (rest[i].startsWith("-")) {
+        bad(`${NAME} handoff --screen: unknown option ${rest[i]}`);
       } else break;
     }
     await run(async () => handOffScreen(rest.slice(i).join(" "), { front: front || frontLast || undefined }));
   } else if (rest[0] === "--stream") await run(async () => {
     if (isRemote()) throw new DeskError("handoff --stream requires a local adb/cast socket and is not supported in remote mode", "DESK_REFUSED");
+    const unknown = rest.slice(1).find((a) => a.startsWith("-"));
+    if (unknown) bad(`${NAME} handoff --stream: unknown option ${unknown}`);
     if (!/^[\w.-]+:\d+$/.test(rest[1] || "")) throw new Error(`usage: ${NAME} handoff --stream <host:port> [name] [reason]`);
     const { startHandoff } = await import("./handoff.mjs");
     const link = await startHandoff({ stream: rest[1], app: rest[2] || "手机", reason: rest.slice(3).join(" ") });
     return { handedOff: rest[2] || "手机", url: link?.url ?? null, again: link?.again === true };
   });
+  else if (rest[0].startsWith("-")) bad(`${NAME} handoff: unknown option ${rest[0]}`);
   else await run(async () => handOff(rest[0], rest.slice(1).join(" ")));
-} else if (cmd === "takeback") await run(async () => takeBack(rest.join(" ") || undefined));
-else if (cmd === "record") {
+} else if (cmd === "takeback") {
+  const unknown = rest.find((a) => a.startsWith("-"));
+  if (unknown) bad(`${NAME} takeback: unknown option ${unknown}`);
+  await run(async () => takeBack(rest.join(" ") || undefined));
+} else if (cmd === "record") {
   const [action, ...rargs] = rest;
   if (action === "start") {
     let fps, minutes, noAudio = false;
@@ -128,29 +139,48 @@ else if (cmd === "record") {
     const [target, file] = pos;
     if (!target || pos.length > 2) bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio]`);
     await run(async () => record(target, { path: file, ...(fps !== undefined ? { fps } : {}), ...(minutes !== undefined ? { minutes } : {}), ...(noAudio ? { audio: false } : {}) }));
-  } else if (action === "stop") await run(async () => stopRecording(rargs[0]));
-  else if (action === "list") await run(recordings);
-  else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list`);
+  } else if (action === "stop") {
+    const unknown = rargs.find((a) => a.startsWith("-"));
+    if (unknown) bad(`${NAME} record stop: unknown option ${unknown}`);
+    if (rargs.length > 1) bad(`usage: ${NAME} record stop [id]`);
+    await run(async () => stopRecording(rargs[0]));
+  } else if (action === "list") {
+    if (rargs.length) bad(`${NAME} record list: unexpected argument ${rargs[0]}`);
+    await run(recordings);
+  } else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list`);
 }
 else if (cmd === "agent") {
   const [sub = "start", ...aargs] = rest;
-  const flagVal = (name) => {
-    const i = aargs.indexOf(name);
-    if (i < 0) return undefined;
-    if (i + 1 >= aargs.length) bad(`${NAME} agent ${sub}: ${name} requires a value`);
-    return aargs[i + 1];
+  const parseAgentFlags = (valueFlags, boolFlags = []) => {
+    const out = {};
+    for (let i = 0; i < aargs.length; i++) {
+      const a = aargs[i];
+      if (valueFlags.includes(a)) {
+        if (i + 1 >= aargs.length) bad(`${NAME} agent ${sub}: ${a} requires a value`);
+        out[a] = aargs[++i];
+      } else if (boolFlags.includes(a)) {
+        out[a] = true;
+      } else if (a.startsWith("-")) {
+        bad(`${NAME} agent ${sub}: unknown option ${a}`);
+      } else {
+        bad(`${NAME} agent ${sub}: unexpected argument ${a}`);
+      }
+    }
+    return out;
   };
   if (sub === "setup") {
+    const f = parseAgentFlags(["--relay", "--name"], ["--rotate"]);
     await run(async () => {
       const { registerDevice } = await import("./agent.mjs");
       const saved = await registerDevice({
-        relay: flagVal("--relay"),
-        name: flagVal("--name"),
-        rotateToken: aargs.includes("--rotate"),
+        relay: f["--relay"],
+        name: f["--name"],
+        rotateToken: Boolean(f["--rotate"]),
       });
       return { deviceId: saved.deviceId, deskUrl: saved.deskUrl, deskToken: saved.deskToken, relay: saved.relay, name: saved.name };
     });
   } else if (sub === "status") {
+    parseAgentFlags([], []);
     await run(async () => {
       const { loadRemoteState } = await import("./agent.mjs");
       const s = loadRemoteState();
@@ -158,17 +188,18 @@ else if (cmd === "agent") {
       return { deviceId: s.deviceId, deskUrl: s.deskUrl, relay: s.relay, name: s.name, hasToken: Boolean(s.deskToken), updatedAt: s.updatedAt };
     });
   } else if (sub === "start") {
+    const f = parseAgentFlags(["--relay", "--cloud-api", "--cloud-token"], []);
     await run(async () => {
       const { loadRemoteState, startAgent } = await import("./agent.mjs");
       const s = loadRemoteState();
       if (!s) throw new Error(`remote agent is not set up; run \`${NAME} agent setup\` first`);
       const agent = startAgent({
-        relay: flagVal("--relay") || s.relay,
+        relay: f["--relay"] || s.relay,
         deviceId: s.deviceId,
         deviceKey: s.deviceKey,
         deskToken: s.deskToken,
-        cloudApi: flagVal("--cloud-api") || process.env.MIU_CLOUD_API || s.cloudApi || "",
-        cloudToken: flagVal("--cloud-token") || process.env.MIU_CLOUD_TOKEN || s.cloudToken || "",
+        cloudApi: f["--cloud-api"] || process.env.MIU_CLOUD_API || s.cloudApi || "",
+        cloudToken: f["--cloud-token"] || process.env.MIU_CLOUD_TOKEN || s.cloudToken || "",
       });
       const onSig = async () => { await agent.stop(); };
       process.once("SIGINT", onSig);
@@ -182,7 +213,7 @@ else if (cmd === "agent") {
     bad(`usage: ${NAME} agent setup [--relay <url>] [--name <name>] [--rotate] | agent start [--relay <url>] [--cloud-api <url>] [--cloud-token <token>] | agent status`);
   }
 }
-else if (cmd === "status") await run(status);
-else if (cmd === "apps") await run(apps);
-else if (cmd === "done") await run(finish);
+else if (cmd === "status") { if (rest.length) bad(`${NAME} status: unexpected argument ${rest[0]}`); await run(status); }
+else if (cmd === "apps") { if (rest.length) bad(`${NAME} apps: unexpected argument ${rest[0]}`); await run(apps); }
+else if (cmd === "done") { if (rest.length) bad(`${NAME} done: unexpected argument ${rest[0]}`); await run(finish); }
 else { console.log(named(USAGE)); if (cmd && cmd !== "help" && cmd !== "--help") process.exitCode = 2; }

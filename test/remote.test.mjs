@@ -462,6 +462,27 @@ try {
     let badJsonErr = null;
     try { openRequest(key, makeRawSealed(Buffer.concat([Buffer.from([0]), Buffer.from("{bad json")]))); } catch (e) { badJsonErr = e; }
     assert.equal(badJsonErr?.code, "bad_request");
+
+    // tidy-1835 #3: CLI rejects unknown --flags instead of silently swallowing them
+    for (const badArgs of [
+      ["handoff", "--unknown"],
+      ["handoff", "--screen", "--bogus"],
+      ["handoff", "--last", "--bogus"],
+      ["takeback", "--bogus"],
+      ["record", "stop", "--bogus"],
+      ["record", "list", "--bogus"],
+      ["agent", "setup", "--bogus"],
+      ["agent", "start", "--bogus"],
+      ["agent", "status", "--bogus"],
+      ["status", "--bogus"],
+      ["apps", "--bogus"],
+      ["done", "--bogus"],
+    ]) {
+      let cliErr = null;
+      try { await execFileAsync(process.execPath, [CLI, ...badArgs]); } catch (e) { cliErr = e; }
+      assert.ok(cliErr && cliErr.code === 2, `CLI must exit 2 on ${badArgs.join(" ")}`);
+      assert.match(cliErr.stderr, /unknown option|unexpected argument/i);
+    }
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });
