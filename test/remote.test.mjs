@@ -1,6 +1,7 @@
 // End-to-end tests for Miu Desk's outbound E2EE reverse control relay, desktop agent,
 // remote HTTPS transport, security guardrails, screenshot hydration, handoff bridging, and heartbeats.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -415,6 +416,52 @@ try {
       relayServer?.close();
       cloudServer?.close();
     }
+  });
+
+  await test("BC-377: remoteRpc catches invalid URLs & allows http://[::1], seal unpackJson tags bad_request", async () => {
+    const { remoteRpc } = await import("../src/remote.mjs");
+    const prevUrl = process.env.MIU_DESK_URL;
+    const prevTok = process.env.MIU_DESK_TOKEN;
+    try {
+      process.env.MIU_DESK_TOKEN = "test-token-bc377";
+      process.env.MIU_DESK_URL = "http://evil.example.com/rpc";
+      const badRes = await remoteRpc({ cmd: "status" }, 1000);
+      assert.equal(badRes.ok, false);
+      assert.equal(badRes.code, "bad_request");
+      assert.match(badRes.error, /https:\/\//);
+
+      process.env.MIU_DESK_URL = "not-a-valid-url";
+      const invalidRes = await remoteRpc({ cmd: "status" }, 1000);
+      assert.equal(invalidRes.ok, false);
+      assert.equal(invalidRes.code, "bad_request");
+
+      // http://[::1] is treated as loopback (passes validateUrl; fails with unreachable/timeout rather than bad_request)
+      process.env.MIU_DESK_URL = "http://[::1]:1/rpc";
+      const ipv6Res = await remoteRpc({ cmd: "status" }, 1000, { retries: 0 });
+      assert.equal(ipv6Res.ok, false);
+      assert.notEqual(ipv6Res.code, "bad_request");
+    } finally {
+      if (prevUrl === undefined) delete process.env.MIU_DESK_URL; else process.env.MIU_DESK_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.MIU_DESK_TOKEN; else process.env.MIU_DESK_TOKEN = prevTok;
+    }
+
+    // seal.mjs unpackJson attaches code: "bad_request" for malformed decrypted JSON / bad compression flag
+    const key = deriveKey("seal-bc377-token");
+    const makeRawSealed = (payloadBytes) => {
+      const plain = Buffer.allocUnsafe(8 + payloadBytes.length);
+      plain.writeBigUInt64BE(BigInt(Date.now()), 0);
+      payloadBytes.copy(plain, 8);
+      const nonce = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv("aes-256-gcm", key, nonce);
+      const enc = Buffer.concat([cipher.update(plain), cipher.final()]);
+      return "e1." + Buffer.concat([nonce, enc, cipher.getAuthTag()]).toString("base64url");
+    };
+    let badFlagErr = null;
+    try { openRequest(key, makeRawSealed(Buffer.from([9, 123, 125]))); } catch (e) { badFlagErr = e; }
+    assert.equal(badFlagErr?.code, "bad_request");
+    let badJsonErr = null;
+    try { openRequest(key, makeRawSealed(Buffer.concat([Buffer.from([0]), Buffer.from("{bad json")]))); } catch (e) { badJsonErr = e; }
+    assert.equal(badJsonErr?.code, "bad_request");
   });
 } finally {
   fs.rmSync(tmpRoot, { recursive: true, force: true });

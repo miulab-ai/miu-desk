@@ -38,7 +38,7 @@ function validateUrl(raw) {
   try { parsed = new URL(raw); } catch {
     throw Object.assign(new Error(`invalid MIU_DESK_URL: ${raw}`), { code: "bad_request" });
   }
-  const local = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  const local = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
   if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && local)) {
     throw Object.assign(new Error(`MIU_DESK_URL must use https:// (got ${parsed.protocol})`), { code: "bad_request" });
   }
@@ -88,7 +88,12 @@ function keyFor(token) {
 export async function remoteRpc(req, timeoutMs = 60_000, { retries } = {}) {
   const cfg = remoteConfig();
   if (!cfg) return null;
-  const endpoint = validateUrl(cfg.url);
+  let endpoint;
+  try {
+    endpoint = validateUrl(cfg.url);
+  } catch (err) {
+    return { ok: false, code: err?.code || "bad_request", error: err?.message || String(err) };
+  }
   const key = keyFor(cfg.token);
   const readOnly = isReadOnly(req);
   const maxRetries = retries !== undefined ? retries : (readOnly ? RETRIES : 0);

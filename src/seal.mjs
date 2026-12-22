@@ -30,18 +30,26 @@ function packJson(obj) {
 }
 
 function unpackJson(packed) {
-  if (!packed.length) throw new Error("empty payload");
+  if (!packed.length) throw Object.assign(new Error("empty payload"), { code: "bad_request" });
   const flag = packed[0];
   const body = packed.subarray(1);
   let jsonBuf;
   if (flag === 0) {
     jsonBuf = body;
   } else if (flag === 1) {
-    jsonBuf = zlib.inflateRawSync(body, { maxOutputLength: MAX_DECOMPRESSED });
+    try {
+      jsonBuf = zlib.inflateRawSync(body, { maxOutputLength: MAX_DECOMPRESSED });
+    } catch (err) {
+      throw Object.assign(new Error(`failed to decompress payload: ${err?.message || err}`), { code: "bad_request" });
+    }
   } else {
-    throw new Error(`unknown compression flag ${flag}`);
+    throw Object.assign(new Error(`unknown compression flag ${flag}`), { code: "bad_request" });
   }
-  return JSON.parse(jsonBuf.toString("utf8"));
+  try {
+    return JSON.parse(jsonBuf.toString("utf8"));
+  } catch (err) {
+    throw Object.assign(new Error(`malformed JSON payload: ${err?.message || err}`), { code: "bad_request" });
+  }
 }
 
 /** Seals a client request with a fresh 12-byte nonce and millisecond timestamp. Returns { wire, nonce }. */

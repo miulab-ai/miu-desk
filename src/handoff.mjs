@@ -129,7 +129,21 @@ async function host(path) {
   const state = readJson(path, null);
   if (!state) process.exit(1);
   const key = Buffer.from(state.key, "base64url");
-  const log = (text) => { try { fs.appendFileSync(path.replace(/\.json$/, ".log"), `${new Date().toISOString()} ${text}\n`); } catch {} };
+  const logPath = path.replace(/\.json$/, ".log");
+  const MAX_LOG_BYTES = 256 * 1024;
+  const KEEP_LOG_BYTES = 64 * 1024;
+  const log = (text) => {
+    try {
+      try {
+        const st = fs.statSync(logPath);
+        if (st.size > MAX_LOG_BYTES) {
+          const buf = fs.readFileSync(logPath);
+          fs.writeFileSync(logPath, buf.subarray(Math.max(0, buf.length - KEEP_LOG_BYTES)));
+        }
+      } catch {}
+      fs.appendFileSync(logPath, `${new Date().toISOString()} ${text}\n`);
+    } catch {}
+  };
   const seal = (plain) => {
     const iv = crypto.randomBytes(12);
     const c = crypto.createCipheriv("aes-256-gcm", key, iv);
@@ -277,16 +291,31 @@ async function host(path) {
   };
 
   let staleTimer = null;
-  const finish = async (message) => {
+  let reconnectTimer = null;
+  const finish = async (message, { selfExit = false } = {}) => {
     if (over) return;
     over = true;
     clearIdle();
     clearTimeout(closedTimer);
     closedTimer = null;
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
     clearInterval(staleTimer);
     staleTimer = null;
     clearTimeout(agentTimer);
     agentTimer = null;
+    if (selfExit) {
+      if (control === "owner" || everOpened) {
+        control = "agent";
+        tell("closed", `${message} 控制权已交回给助理。`);
+      }
+      try {
+        const cur = readJson(path, null);
+        if (!cur || cur.pid === process.pid) {
+          for (const ext of [".json", ".jpg"]) { try { fs.rmSync(path.replace(/\.json$/, ext), { force: true }); } catch {} }
+        }
+      } catch {}
+    }
     try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
     log(`over: ${message}`);
     process.exit(0);
@@ -313,8 +342,8 @@ async function host(path) {
     sendMeta(0);
     broadcastStatus();
   });
-  process.on("SIGTERM", () => finish(readJson(path, state).why || `助理已经收回${state.window === 0 ? "屏幕" : state.stream ? "手机" : "这个窗口"},可以关掉这个页面。`));
-  setTimeout(() => finish(`这个链接开了 ${MAX_HOURS} 个小时,已经关掉。需要的话请让助理重新发一个。`), MAX_HOURS * 3600_000);
+  process.on("SIGTERM", () => finish(readJson(path, state).why || `助理已经收回${state.window === 0 ? "屏幕" : state.stream ? "手机" : "这个窗口"},可以关掉这个页面。`, { selfExit: false }));
+  setTimeout(() => finish(`这个链接开了 ${MAX_HOURS} 个小时,已经关掉。需要的话请让助理重新发一个。`, { selfExit: true }), MAX_HOURS * 3600_000);
 
   // ---- what is shown and operated: one window of this Mac, or a screen that streams itself ----
   const shot = path.replace(/\.json$/, ".jpg");
@@ -560,11 +589,12 @@ async function host(path) {
     pump();
   }
 
+  let reconnectBackoffMs = 1000;
   const connect = () => {
     if (over) return;
     const w = new WebSocket(`${state.relay.replace(/^http/, "ws")}/h/${state.id}/host`);
     w.binaryType = "arraybuffer";
-    w.onopen = () => { try { w.send(JSON.stringify({ hostKey: state.hostKey })); } catch {} ws = w; needFull = true; acked = seq; wake(); };
+    w.onopen = () => { reconnectBackoffMs = 1000; try { w.send(JSON.stringify({ hostKey: state.hostKey })); } catch {} ws = w; needFull = true; acked = seq; wake(); };
     w.onmessage = (m) => {
       if (typeof m.data !== "string") { const b = Buffer.from(m.data); if (b.length > 4) incoming(b.readUInt32BE(0), b.subarray(4)); return; }
       let c;
@@ -593,9 +623,11 @@ async function host(path) {
     w.onerror = () => {};
     w.onclose = (e) => {
       if (ws === w) ws = null;
-      if (e.code === 4410 || e.code === 4403) return finish("交接结束了。");
-      log(`relay connection closed (${e.code}), connecting again`);
-      setTimeout(connect, 1000);
+      if (e.code === 4410 || e.code === 4403) return finish("交接结束了。", { selfExit: true });
+      const delay = Math.round(reconnectBackoffMs * (0.85 + Math.random() * 0.3));
+      reconnectBackoffMs = Math.min(30_000, Math.round(reconnectBackoffMs * 2));
+      log(`relay connection closed (${e.code}), connecting again in ${delay}ms`);
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
     };
   };
   connect();
@@ -638,7 +670,7 @@ async function host(path) {
       log(`could not look: ${res?.error || "no answer"}`);
       const windowGone = res?.code === "no_window" || /\bno window \d+ on screen\b|the window is closed/i.test(res?.error || "");
       if (windowGone) {
-        if (++misses >= 3) return finish("这个窗口已经关掉了。");
+        if (++misses >= 3) return finish("这个窗口已经关掉了。", { selfExit: true });
       } else {
         misses = 0;
       }
