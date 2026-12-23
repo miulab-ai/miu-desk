@@ -207,7 +207,7 @@ await win.dragAndDrop("@2", [300, 300])`);
   r = await script(`await handOff("Terminal", "x")\nawait app("Terminal")`);
   ok("handing it off does not open it to the script", r.code === 1 && r.out.includes("off limits"), r.out);
 
-  r = await script(`const win = await app("Notes")\nawait win.waitForSelector('text=Nowhere', { timeout: 400 })`);
+  r = await script(`const win = await app("Notes")\nawait win.waitForSelector('text=Nowhere', { timeout: 60 })`);
   ok("waitForSelector reports what did not appear", r.code === 1 && r.out.includes("DESK_WAIT_TIMEOUT") && r.out.includes("did not appear"), r.out);
 
   broker.busy = true;
@@ -230,9 +230,9 @@ await win.dragAndDrop("@2", [300, 300])`);
   r = await cli(["nodejs", join(HOME, "does-not-exist.mjs")]);
   ok("cli reports missing script file cleanly without a stack trace", r.code === 1 && r.out.includes("ENOENT") && !r.out.includes("at readFileSync"), r.out);
   mac.requests.length = 0;
-  r = await cli(["nodejs", "--timeout", "0.15"], `const win = await app("Notes"); for (;;) { await sleep(60); await win.mouse.click(1, 1); }`);
+  r = await cli(["nodejs", "--timeout", "0.08"], `const win = await app("Notes"); for (;;) { await sleep(25); await win.mouse.click(1, 1); }`);
   const clicksAtExit = mac.requests.filter((x) => x.cmd === "click").length;
-  await sleep(180);
+  await sleep(80);
   const clicksAfterExit = mac.requests.filter((x) => x.cmd === "click").length;
   ok("timed-out script exits immediately so background loops stop clicking", r.code === 1 && r.out.includes("DESK_SCRIPT_TIMEOUT") && clicksAfterExit === clicksAtExit, `${r.out} | ${clicksAtExit} -> ${clicksAfterExit}`);
 
@@ -255,7 +255,14 @@ await win.dragAndDrop("@2", [300, 300])`);
       relay.stderr.on("data", (d) => (out += d));
       relay.once("exit", (code) => { clearTimeout(timer); reject(new Error(`relay exited early (${code}): ${out}`)); });
     });
-    const wait = async (cond, ms = 6000) => { for (let i = 0; i < ms / 25 && !(await cond()); i++) await sleep(25); return Boolean(await cond()); };
+    const wait = async (cond, ms = 6000) => {
+      const until = Date.now() + ms;
+      while (!(await cond())) {
+        if (Date.now() >= until) return false;
+        await sleep(10);
+      }
+      return true;
+    };
 
     // Relay hardening regressions: malformed URL, CSP Host injection, and upgrade coalesced `head`.
     {
@@ -328,7 +335,7 @@ await win.dragAndDrop("@2", [300, 300])`);
         b.ws.binaryType = "arraybuffer";
         b.ws.onerror = () => {};
         b.ws.onclose = (e) => {
-          if (!stopped && e.code === 4404) { retry = setTimeout(open, 50); }
+          if (!stopped && e.code === 4404) { retry = setTimeout(open, 15); }
           else b.closed = e.code;
         };
         b.ws.onmessage = (m) => {
@@ -429,7 +436,7 @@ await win.dragAndDrop("@2", [300, 300])`);
     // no spurious closed when already returned, and SIGUSR1 clearing a pending closedTimer.
     {
       const ev2 = join(HOME, "events2");
-      const env2 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev2}"`, MIU_DESK_BYE_MS: "120", MIU_DESK_GONE_MS: "1200" };
+      const env2 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev2}"`, MIU_DESK_BYE_MS: "60", MIU_DESK_GONE_MS: "350" };
       const evText = () => { try { return fs.readFileSync(ev2, "utf8"); } catch { return ""; } };
       r = await cli(["handoff", "--screen", "close", "test"], "", env2);
       const [, id2, k2] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
@@ -437,14 +444,16 @@ await win.dragAndDrop("@2", [300, 300])`);
       // 1. Unannounced disconnect (e.g. switching to Authenticator) does NOT fire closed at BYE_MS.
       let g = browserAt(id2, key2);
       await wait(() => g.status && evText().includes("opened"));
+      const disconnectedAt = Date.now();
       g.close();
-      await sleep(260);
+      await sleep(140);
       ok("unannounced disconnect (backgrounding for 2FA) does not fire closed right away", !evText().includes("closed"), evText());
       // 2. Regression (BC-225): SIGUSR1 re-handoff while closedTimer is pending (0 guests) clears the
       // stale timer without firing closed, releases control to agent (no deadlock if owner never opens),
       // and re-arms grantOnJoin so reconnecting grants owner control immediately.
       await cli(["handoff", "--screen", "re-handoff", "cancels", "timer"], "", env2);
-      await sleep(1100);
+      const waitPastGone = 460 - (Date.now() - disconnectedAt);
+      if (waitPastGone > 0) await sleep(waitPastGone);
       const notDeadlocked = await script(`const win = await app("Notes")\nawait win.click("@2")`);
       ok("SIGUSR1 re-handoff with 0 guests clears pending closedTimer without deadlocking agent", !evText().includes("closed") && notDeadlocked.code === 0, `${evText()} | ${notDeadlocked.out}`);
       // 3. Reconnect -> grantOnJoin grants owner immediately; explicitly send bye and close -> fires closed quickly!
@@ -466,7 +475,7 @@ await win.dragAndDrop("@2", [300, 300])`);
       g.send({ t: "bye" });
       await sync(g);
       g.close();
-      await sleep(240);
+      await sleep(140);
       ok("closing the page after already handing control back does not emit a spurious closed", (evText().split("closed").length - 1) === beforeClosed && !evText().includes("idle"), evText());
       await cli(["takeback"], "", env2);
     }
@@ -475,7 +484,7 @@ await win.dragAndDrop("@2", [300, 300])`);
     // is evicted after MIU_DESK_GUEST_STALE_MS and returns control to agent after GONE_MS.
     {
       const ev4 = join(HOME, "events4");
-      const env4 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev4}"`, MIU_DESK_GUEST_STALE_MS: "300", MIU_DESK_GONE_MS: "200" };
+      const env4 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev4}"`, MIU_DESK_GUEST_STALE_MS: "150", MIU_DESK_GONE_MS: "100" };
       const evText4 = () => { try { return fs.readFileSync(ev4, "utf8"); } catch { return ""; } };
       r = await cli(["handoff", "--screen", "stale", "test"], "", env4);
       const [, id4, k4] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
@@ -489,16 +498,16 @@ await win.dragAndDrop("@2", [300, 300])`);
       await cli(["takeback"], "", env4);
     }
 
-    // Post-operation idle auto-return (2 min in prod; 300 ms here): never fires before operating, fires after operating + inactivity, flips control to agent and keeps the page open.
+    // Post-operation idle auto-return (2 min in prod; 120 ms here): never fires before operating, fires after operating + inactivity, flips control to agent and keeps the page open.
     {
       const ev3 = join(HOME, "events3");
-      const env3 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev3}"`, MIU_DESK_IDLE_MS: "300" };
+      const env3 = { ...relayEnv, MIU_DESK_HANDOFF_EVENT: `printf '%s\\n' "$MIU_DESK_EVENT" >> "${ev3}"`, MIU_DESK_IDLE_MS: "120" };
       const evText3 = () => { try { return fs.readFileSync(ev3, "utf8"); } catch { return ""; } };
       r = await cli(["handoff", "--screen", "idle", "test"], "", env3);
       const [, id3, k3] = r.out.match(/https:\/\/relay\.test\/h\/([\w-]+)#k=([\w-]+)/) || [];
       const b3 = browserAt(id3, Buffer.from(k3 || "", "base64url"));
       await wait(() => b3.status);
-      await sleep(420);
+      await sleep(180);
       ok("waiting without operating never triggers idle auto-return", !evText3().includes("idle") && b3.status?.control === "owner", `${evText3()} | ${JSON.stringify(b3.status)}`);
       b3.send({ t: "click", x: 20, y: 20 });
       ok("operating then staying idle automatically returns control to the agent and keeps the page open", await wait(() => evText3().includes("idle") && b3.status?.control === "agent", 2000) && b3.closed === null, `${evText3()} | ${JSON.stringify(b3.status)}`);
@@ -544,7 +553,7 @@ await win.dragAndDrop("@2", [300, 300])`);
         const s = JSON.parse(fs.readFileSync(join(runDir, f), "utf8"));
         if (s?.pid && alive(s.pid)) {
           try { process.kill(s.pid, "SIGTERM"); } catch {}
-          for (let i = 0; i < 15 && alive(s.pid); i++) await sleep(50);
+          for (let i = 0; i < 75 && alive(s.pid); i++) await sleep(10);
           if (alive(s.pid)) try { process.kill(s.pid, "SIGKILL"); } catch {}
         }
       } catch {}
@@ -552,7 +561,7 @@ await win.dragAndDrop("@2", [300, 300])`);
   } catch {}
   if (relay && relay.exitCode === null) {
     try { relay.kill("SIGTERM"); } catch {}
-    for (let i = 0; i < 15 && relay.exitCode === null; i++) await sleep(50);
+    for (let i = 0; i < 75 && relay.exitCode === null; i++) await sleep(10);
     if (relay.exitCode === null) try { relay.kill("SIGKILL"); } catch {}
   }
   for (const s of servers) { try { s.close(); } catch {} }

@@ -113,10 +113,10 @@ export async function stopHandoff(why) {
   if (why) writeState(file, { ...state, why });
   if (state.pid) {
     try { process.kill(state.pid, "SIGTERM"); } catch {}
-    for (let i = 0; i < 20 && alive(state.pid); i++) await sleep(100);
+    for (let i = 0; i < 100 && alive(state.pid); i++) await sleep(20);
     if (alive(state.pid)) {
       try { process.kill(state.pid, "SIGKILL"); } catch {}
-      for (let i = 0; i < 10 && alive(state.pid); i++) await sleep(50);
+      for (let i = 0; i < 25 && alive(state.pid); i++) await sleep(20);
     }
   }
   const operated = readJson(file, state).operated === true;
@@ -316,7 +316,21 @@ async function host(path) {
         }
       } catch {}
     }
-    try { toAll(frame({ closed: message })); await sleep(300); if (up()) ws.send("end"); await sleep(300); } catch {}
+    try {
+      if (guests.size) {
+        toAll(frame({ closed: message }));
+        await sleep(300);
+      }
+      if (up()) {
+        const w = ws;
+        const closed = new Promise((r) => {
+          const t = setTimeout(r, 300);
+          w.addEventListener("close", () => { clearTimeout(t); r(); }, { once: true });
+        });
+        w.send("end");
+        await closed;
+      }
+    } catch {}
     log(`over: ${message}`);
     process.exit(0);
   };
@@ -623,6 +637,7 @@ async function host(path) {
     w.onerror = () => {};
     w.onclose = (e) => {
       if (ws === w) ws = null;
+      if (over) return;
       if (e.code === 4410 || e.code === 4403) return finish("交接结束了。", { selfExit: true });
       const delay = Math.round(reconnectBackoffMs * (0.85 + Math.random() * 0.3));
       reconnectBackoffMs = Math.min(30_000, Math.round(reconnectBackoffMs * 2));

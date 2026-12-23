@@ -333,8 +333,9 @@ class Window {
     for (;;) {
       const there = (await this.find(target)).length > 0;
       if (there === (state !== "hidden")) return true;
-      if (Date.now() > until) throw new DeskError(`waited ${timeout} ms and ${target} ${state === "hidden" ? "is still there" : "did not appear"}. A snapshot shows what the window holds instead.`, "DESK_WAIT_TIMEOUT");
-      await sleep(300);
+      const left = until - Date.now();
+      if (left <= 0) throw new DeskError(`waited ${timeout} ms and ${target} ${state === "hidden" ? "is still there" : "did not appear"}. A snapshot shows what the window holds instead.`, "DESK_WAIT_TIMEOUT");
+      await sleep(Math.min(300, left));
     }
   }
   async waitForTimeout(ms) { await sleep(ms); }
