@@ -147,7 +147,7 @@ else if (cmd === "nodejs") {
   } else if (action === "list") {
     if (rargs.length) bad(`${NAME} record list: unexpected argument ${rargs[0]}`);
     await run(recordings);
-  } else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] | record stop [id] | record list`);
+  } else bad(`usage: ${NAME} record start <app|--screen> [file.mp4] [--fps n] [--minutes m] [--no-audio] | record stop [id] | record list`);
 }
 else if (cmd === "agent") {
   const [sub = "start", ...aargs] = rest;
