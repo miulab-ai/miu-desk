@@ -1363,9 +1363,44 @@ func mouse(_ req: [String: Any]) throws -> [String: Any] {
 // MARK: - main
 
 let args = CommandLine.arguments
-guard args.count >= 2 else {
-    fputs("usage: MiuDesk <socket path>\n", stderr)
-    exit(2)
+let socketArg = args.dropFirst().first { !$0.hasPrefix("-psn_") }
+guard let socketPath = socketArg else {
+    // CLI invocation from a terminal: keep standard usage + exit(2).
+    if isatty(STDIN_FILENO) != 0 {
+        fputs("usage: MiuDesk <socket path>\n", stderr)
+        exit(2)
+    }
+    // User double-clicked MiuDesk.app from Launchpad / Finder / Applications:
+    // auto-launch Miu.app if installed, otherwise show a clear explanation instead of silently exiting.
+    let fm = FileManager.default
+    var miuAppURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "ai.miulab.MiuApp")
+    if miuAppURL == nil {
+        let candidates = [
+            "/Applications/Miu.app",
+            (NSHomeDirectory() as NSString).appendingPathComponent("Applications/Miu.app"),
+        ]
+        if let found = candidates.first(where: { fm.fileExists(atPath: $0) }) {
+            miuAppURL = URL(fileURLWithPath: found)
+        }
+    }
+    if let appURL = miuAppURL {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", appURL.path]
+        try? proc.run()
+        proc.waitUntilExit()
+        exit(0)
+    }
+    let app = NSApplication.shared
+    app.setActivationPolicy(.accessory)
+    app.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = "MiuDesk 是 Miu 的后台辅助组件"
+    alert.informativeText = "MiuDesk 会在后台自动运行，无需手动打开。请从「应用程序」或启动台打开「Miu」主程序。"
+    alert.addButton(withTitle: "知道了")
+    alert.runModal()
+    exit(0)
 }
 signal(SIGPIPE, SIG_IGN)
 
@@ -1379,6 +1414,6 @@ _ = CGRequestScreenCaptureAccess()
 _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
 
 // config.json sits next to run/: <home>/run/bridge.sock -> <home>/config.json
-configPath = URL(fileURLWithPath: args[1]).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("config.json").path
+configPath = URL(fileURLWithPath: socketPath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("config.json").path
 
-serve(args[1])
+serve(socketPath)
