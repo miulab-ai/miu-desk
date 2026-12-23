@@ -74,7 +74,9 @@ presses. `type(selector, text)` focuses the element and types at the keyboard.
 ### By sight: screenshot, mouse and keyboard
 
 Some windows expose few or no elements (games, canvases, maps, some chat and cross-platform apps).
-A snapshot of such a window says so and comes with a picture.
+A snapshot of such a window says so and comes with a picture. On macOS, Miu Desk holds the system
+Screen Recording permission needed for window/screen captures; running macOS `screencapture` directly
+from a background daemon fails without Screen Recording permission.
 
 ```js
 const path = await win.screenshot();           // a JPEG; or { path: "/absolute/file.jpg" }
