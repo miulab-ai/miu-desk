@@ -1365,8 +1365,9 @@ func mouse(_ req: [String: Any]) throws -> [String: Any] {
 let args = CommandLine.arguments
 let socketArg = args.dropFirst().first { !$0.hasPrefix("-psn_") }
 guard let socketPath = socketArg else {
-    // CLI invocation from a terminal: keep standard usage + exit(2).
-    if isatty(STDIN_FILENO) != 0 {
+    // Only treat as user double-click from Launchpad/Finder when launched by LaunchServices (ppid == 1).
+    // CLI invocations and background non-TTY subprocesses keep standard usage + exit(2) without popping GUI dialogs.
+    if getppid() != 1 {
         fputs("usage: MiuDesk <socket path>\n", stderr)
         exit(2)
     }
