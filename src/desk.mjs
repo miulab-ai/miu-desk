@@ -440,7 +440,8 @@ export async function handOffScreen(reason = "", { front } = {}) {
         frontError = "no previous window recorded for this holder";
       } else {
         const info = await desk({ cmd: "open", app: want.bundle || want.app, launch: false, owner: true }, 30_000);
-        const win = want.window ? info.windows.find((w) => w.id === want.window) || info.windows[0] : info.windows[0];
+        const fullWin = info.windows.find((w) => (w.w == null || w.w >= 400) && (w.h == null || w.h >= 300)) || info.windows[0];
+        const win = want.window ? info.windows.find((w) => w.id === want.window) || fullWin : fullWin;
         if (win) {
           await desk({ cmd: "activate", window: win.id, owner: true });
           frontApp = info.name;
