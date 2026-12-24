@@ -13,7 +13,10 @@ issue for a vulnerability. You will get an answer within a few days.
 - Apps on the closed list (terminals, password managers, Keychain Access, System Settings by
   default) are not operated or window-recorded for an agent (`DESK_OFF_LIMITS`).
 - An agent's typing or filling into a password field (`AXRole` or `AXSubrole` `AXSecureTextField`)
-  is refused (`DESK_PASSWORD_FIELD`), and password field values are masked in snapshots.
+  is refused by default (`DESK_PASSWORD_FIELD`), and password field values are masked in snapshots.
+  Only when the owner explicitly provides a credential and authorizes entering it may an agent pass
+  `{ allowPassword: true }` (with the value redacted as `***` in action receipts); otherwise the
+  step is handed to the owner via `handOff()`.
 - A hand-off link exposes only what was handed off (one window, the whole main display when
   `--screen` is used, or an explicitly attached `--stream` source), allows up to 8 concurrent
   viewers, and closes after at most 12 hours or as soon as the agent calls `takeBack()`. Control
