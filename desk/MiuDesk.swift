@@ -197,7 +197,7 @@ struct Snapshot { var elements: [Int: AXUIElement] = [:]; var ids: [AXKey: Int] 
 var snapshots: [Int: Snapshot] = [:]
 var lastNodes: [[String: Any]] = []
 
-func tree(_ w: Win) throws -> String {
+func tree(_ w: Win, skipWeb: Bool = false) throws -> String {
     try needAX()
     let roots: [AXUIElement]
     if w.id == 0 {
@@ -222,6 +222,7 @@ func tree(_ w: Win) throws -> String {
         if depth > 40 { return }
         let role = axString(e, "AXRole")
         if role == "AXRuler" { return }   // dozens of tab-stop markers nobody acts on
+        if skipWeb && role == "AXWebArea" { return }
         let rect = axFrame(e)
         if let rect, depth > 0, !rect.intersects(w.bounds) || rect.width < 1 || rect.height < 1 { return }
         let title = axString(e, "AXTitle"), desc = axString(e, "AXDescription")
@@ -610,12 +611,13 @@ func state(_ req: [String: Any]) throws -> [String: Any] {
     if w.id != 0 { try guardApp(w.pid) }
     if (req["text"] as? Bool) ?? true {
         do {
-            var text = try tree(w)
+            let skipWeb = (req["skipWeb"] as? Bool) ?? false
+            var text = try tree(w, skipWeb: skipWeb)
             // The interface may still be moving after an action: read again until two reads agree.
             if (req["settle"] as? Bool) == true {
                 for _ in 0..<5 {
                     usleep(180_000)
-                    let again = try tree(w)
+                    let again = try tree(w, skipWeb: skipWeb)
                     if again == text { break }
                     text = again
                 }
