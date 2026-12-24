@@ -319,16 +319,17 @@ func guardTarget(_ w: Win, at p: CGPoint? = nil) throws {
     if let front = NSWorkspace.shared.frontmostApplication { try guardApp(front.processIdentifier) }
 }
 
-let handOff = "It is a password field. Passwords are the owner's to type: hand this step to the owner."
+let handOff = "It is a password field. Passwords require explicit owner authorization: hand this step to the owner (handOff()), or pass allowPassword: true when the owner explicitly provided the credential and asked you to enter it."
 
 func isSecure(_ e: AXUIElement) -> Bool { axString(e, "AXRole") == "AXSecureTextField" || axString(e, "AXSubrole") == "AXSecureTextField" }
 
-// Refuses when the keyboard focus of the app that would get the keys is in a password field.
-// True while a request made on the owner's behalf is handled (their own typing during a hand-off).
+// Refuses when the keyboard focus of the app that would get the keys is in a password field,
+// unless ownerInput is active (hand-off) or the caller explicitly passed allowPassword: true
+// (only for credentials the owner explicitly provided and authorized entering).
 var ownerInput = false
 
-func guardFocus(_ w: Win) throws {
-    if ownerInput { return }   // a password is the owner's to type
+func guardFocus(_ w: Win, allowPassword: Bool = false) throws {
+    if ownerInput || allowPassword { return }
     let pid = w.id != 0 ? w.pid : (NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0)
     guard pid != 0, let f = attr(axApp(pid), "AXFocusedUIElement") else { return }
     if CFGetTypeID(f) == AXUIElementGetTypeID(), isSecure(f as! AXUIElement) { throw Fail(message: handOff, code: "password") }
@@ -668,7 +669,8 @@ func setValue(_ req: [String: Any]) throws -> [String: Any] {
     let w = try findWindow((req["window"] as? Int) ?? 0)
     try guardTarget(w)
     let el = try element(req, w)
-    if isSecure(el) { throw Fail(message: handOff, code: "password") }
+    let allowPassword = (req["allowPassword"] as? Bool) == true
+    if !allowPassword, isSecure(el) { throw Fail(message: handOff, code: "password") }
     guard let value = req["value"] as? String else { throw Fail(message: "set needs value") }
     let r = AXUIElementSetAttributeValue(el, "AXValue" as CFString, value as CFString)
     guard r == .success else { throw Fail(message: "this element does not accept a value (\(r.rawValue)); click it and use type instead") }
@@ -680,7 +682,8 @@ func typeText(_ req: [String: Any]) throws -> [String: Any] {
     let w = try findWindow((req["window"] as? Int) ?? 0)
     guard let text = req["text"] as? String else { throw Fail(message: "type needs text") }
     try guardTarget(w)
-    if req["index"] != nil, isSecure(try element(req, w)) { throw Fail(message: handOff, code: "password") }
+    let allowPassword = (req["allowPassword"] as? Bool) == true
+    if !allowPassword, req["index"] != nil, isSecure(try element(req, w)) { throw Fail(message: handOff, code: "password") }
     let how = aim(w, req)
     if req["index"] != nil {
         let el = try element(req, w)
@@ -689,7 +692,7 @@ func typeText(_ req: [String: Any]) throws -> [String: Any] {
         }
         usleep(120_000)
     }
-    try guardFocus(w)
+    try guardFocus(w, allowPassword: allowPassword)
     try typeEvents(text)
     return ["ok": true, "how": "key events, \(how)"]
 }
@@ -716,7 +719,8 @@ func key(_ req: [String: Any]) throws -> [String: Any] {
     try guardTarget(w)
     let how = aim(w, req)
     // Keys that put characters into a field are typing; shortcuts and navigation are not.
-    if flags.isDisjoint(with: [.maskCommand, .maskControl]), ![36, 48, 53, 115, 116, 119, 121, 123, 124, 125, 126].contains(Int(code)) { try guardFocus(w) }
+    let allowPassword = (req["allowPassword"] as? Bool) == true
+    if flags.isDisjoint(with: [.maskCommand, .maskControl]), ![36, 48, 53, 115, 116, 119, 121, 123, 124, 125, 126].contains(Int(code)) { try guardFocus(w, allowPassword: allowPassword) }
     for _ in 0..<max(1, min(50, (req["count"] as? Int) ?? 1)) { try pressKey(code, flags) }
     return ["ok": true, "how": "key events, \(how)"]
 }

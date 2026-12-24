@@ -158,7 +158,10 @@ silently retried on `502`/`504`/timeout.
 
 - Apps the owner has closed to agents (by default: terminals, password managers, System Settings,
   Keychain Access): `app()` fails and says so. They can still be handed to the owner: `handOff(name, reason)`.
-- Typing or filling into a password field: the error says it is the owner's to type. `handOff()`.
+- Typing or filling into a password field refuses by default (`DESK_PASSWORD_FIELD`). Only enter
+  a password when the owner explicitly gives you the credential and asks you to fill it — pass
+  `{ allowPassword: true }` to `fill()` / `type()` / `keyboard.type()` / `keyboard.press()`;
+  otherwise hand the step to the owner with `handOff()`.
 - Acting while another task holds the screen (`DESK_BUSY`), or while the owner holds control on the
   hand-off page (`DESK_OWNER_BUSY`; reading still works).
 

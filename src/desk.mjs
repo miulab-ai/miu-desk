@@ -173,10 +173,14 @@ class Window {
     };
     // The keyboard, at whatever has the focus in this window.
     this.keyboard = {
-      async type(text) { return self.#act("keyboard.type", JSON.stringify(String(text)), { cmd: "type", text: String(text) }); },
-      async insertText(text) { return this.type(text); },
+      async type(text, { allowPassword = false } = {}) {
+        return self.#act("keyboard.type", allowPassword ? "***" : JSON.stringify(String(text)), { cmd: "type", text: String(text), ...(allowPassword ? { allowPassword: true } : {}) });
+      },
+      async insertText(text, opts) { return this.type(text, opts); },
       /** "Enter", "Escape", "ArrowDown", "Meta+S", "Meta+Shift+G"; the Mac's own names ("cmd+s", "return") work too. */
-      async press(key, { count = 1 } = {}) { return self.#act("keyboard.press", key + (count > 1 ? ` ×${count}` : ""), { cmd: "key", combo: chord(key), ...(count > 1 ? { count } : {}) }); },
+      async press(key, { count = 1, allowPassword = false } = {}) {
+        return self.#act("keyboard.press", key + (count > 1 ? ` ×${count}` : ""), { cmd: "key", combo: chord(key), ...(count > 1 ? { count } : {}), ...(allowPassword ? { allowPassword: true } : {}) });
+      },
     };
   }
   get seenKey() { return `mac:${this.windowId}`; }
@@ -301,18 +305,18 @@ class Window {
   async hover(target) { const n = await this.#node(target); const c = this.#centre(n); this.#at = c; return this.#act("hover", nodeLine(n), { cmd: "mouse", phase: "move", ...c }); }
   /** Give an element the keyboard focus (by clicking it). */
   async focus(target) { const n = await this.#node(target); const r = await this.#act("focus", nodeLine(n), { cmd: "click", index: n.id }); return r; }
-  /** Replace the whole value of an editable element, without the keyboard. */
-  async fill(target, value) {
+  /** Replace the whole value of an editable element, without the keyboard. Pass { allowPassword: true } only when owner explicitly authorized entering a password. */
+  async fill(target, value, { allowPassword = false } = {}) {
     const n = await this.#node(target);
-    return this.#act("fill", `${nodeLine(n)} with ${JSON.stringify(String(value))}`, { cmd: "set", index: n.id, value: String(value) });
+    return this.#act("fill", `${nodeLine(n)} with ${allowPassword ? "***" : JSON.stringify(String(value))}`, { cmd: "set", index: n.id, value: String(value), ...(allowPassword ? { allowPassword: true } : {}) });
   }
-  /** Type into an element as at the keyboard: it is focused first, and what it holds stays. */
-  async type(target, text) {
+  /** Type into an element as at the keyboard: it is focused first, and what it holds stays. Pass { allowPassword: true } only when owner explicitly authorized entering a password. */
+  async type(target, text, { allowPassword = false } = {}) {
     const n = await this.#node(target);
-    return this.#act("type", `${JSON.stringify(String(text))} into ${nodeLine(n)}`, { cmd: "type", text: String(text), index: n.id });
+    return this.#act("type", `${allowPassword ? "***" : JSON.stringify(String(text))} into ${nodeLine(n)}`, { cmd: "type", text: String(text), index: n.id, ...(allowPassword ? { allowPassword: true } : {}) });
   }
   /** Focus an element, then press a key: press("@12", "Enter"). */
-  async press(target, key) { await this.focus(target); return this.keyboard.press(key); }
+  async press(target, key, opts) { await this.focus(target); return this.keyboard.press(key, opts); }
   /** Press the mouse on one element or point, move to another, release. */
   async dragAndDrop(from, to) {
     const a = point(from) || this.#centre(await this.#node(from)), b = point(to) || this.#centre(await this.#node(to));
