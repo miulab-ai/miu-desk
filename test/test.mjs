@@ -92,9 +92,12 @@ try {
       return { ok: true, how: req.index !== undefined ? "accessibility press" : "pointer click, window brought to the front" };
     }
     if (req.cmd === "type") {
-      if (req.index === 6) return { ok: false, code: "password", error: "It is a password field. Passwords are the owner's to type: hand this step to the owner." };
+      if (req.index === 6 && !req.allowPassword) return { ok: false, code: "password", error: "It is a password field. Passwords require explicit owner authorization: hand this step to the owner (handOff()), or pass allowPassword: true when the owner explicitly provided the credential and asked you to enter it." };
       mac.title += req.text;
       return { ok: true, how: "key events, window brought to the front" };
+    }
+    if (req.cmd === "key") {
+      return { ok: true, how: "key event" };
     }
     if (req.cmd === "set") { mac.title = req.value; return { ok: true, how: "accessibility value" }; }
     return { ok: true };
@@ -197,6 +200,20 @@ await win.dragAndDrop("@2", [300, 300])`);
 
   r = await script(`const win = await app("Notes")\nawait win.type("@6", "hunter2")\nconsole.log("not reached")`);
   ok("typing into a password field is refused with DESK_PASSWORD_FIELD and stops the script", r.code === 1 && r.out.includes("DESK_PASSWORD_FIELD") && r.out.includes("password field") && !r.out.includes("not reached"), r.out);
+
+  mac.requests.length = 0;
+  r = await script(`const win = await app("Notes")
+console.log(await win.type("@6", "hunter2-secret", { allowPassword: true }))
+console.log(await win.keyboard.type("kbd-secret", { allowPassword: true }))
+console.log(await win.keyboard.press("s", { allowPassword: true }))`);
+  ok("allowPassword: true forwards opt-in to helper and redacts type/keyboard.type/keyboard.press receipts to ***",
+    r.code === 0 &&
+    !r.out.includes("hunter2-secret") && !r.out.includes("kbd-secret") && !r.out.includes('"target": "s"') &&
+    r.out.includes("***") &&
+    mac.requests.some((x) => x.cmd === "type" && x.index === 6 && x.text === "hunter2-secret" && x.allowPassword === true) &&
+    mac.requests.some((x) => x.cmd === "type" && x.index === undefined && x.text === "kbd-secret" && x.allowPassword === true) &&
+    mac.requests.some((x) => x.cmd === "key" && x.combo === "s" && x.allowPassword === true),
+    `${r.out} | ${JSON.stringify(mac.requests)}`);
 
   r = await script(`await app("Terminal")`);
   ok("a closed app is refused with DESK_OFF_LIMITS", r.code === 1 && r.out.includes("DESK_OFF_LIMITS") && r.out.includes("off limits"), r.out);

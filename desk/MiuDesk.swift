@@ -17,7 +17,8 @@
 // it exists, so a caller can compare two states line by line and keep using an index it saw.
 //
 // Some apps are off limits (terminals, the keychain, System Settings by default; see `policy`),
-// and nothing is ever typed into a password field: those are for the owner.
+// and password fields are refused by default unless the owner is typing during hand-off or the
+// caller explicitly opts in with `allowPassword: true` for owner-provided credentials.
 //
 // Protocol: a Unix socket only this user can open; one JSON object per connection, one reply.
 // The binary is signed with a fixed identity so that rebuilding it keeps the grants.

@@ -115,9 +115,10 @@ purpose-built SDKs; what they share is Miu Desk's hand-off page.
 
 ## Limits, said plainly
 
-- **Not a security boundary.** The denied-app list (`DESK_OFF_LIMITS`) and password-field refusal
-  (`DESK_PASSWORD_FIELD`) protect against mistakes and prompt injection — not against a hostile
-  process already running as your macOS user.
+- **Not a security boundary.** The denied-app list (`DESK_OFF_LIMITS`) and default password-field
+  refusal (`DESK_PASSWORD_FIELD`, overridable only via explicit `{ allowPassword: true }` for
+  owner-authorized credentials) protect against mistakes and prompt injection — not against a
+  hostile process already running as your macOS user.
 - **Accessibility depth varies by app.** Games, canvases, and some cross-platform apps expose sparse
   trees; there, the agent falls back to screenshots and pixel coordinates.
 - **macOS only.** Screen recording (`record`) requires macOS 15 or later.

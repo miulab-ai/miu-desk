@@ -179,7 +179,7 @@ class Window {
       async insertText(text, opts) { return this.type(text, opts); },
       /** "Enter", "Escape", "ArrowDown", "Meta+S", "Meta+Shift+G"; the Mac's own names ("cmd+s", "return") work too. */
       async press(key, { count = 1, allowPassword = false } = {}) {
-        return self.#act("keyboard.press", key + (count > 1 ? ` ×${count}` : ""), { cmd: "key", combo: chord(key), ...(count > 1 ? { count } : {}), ...(allowPassword ? { allowPassword: true } : {}) });
+        return self.#act("keyboard.press", allowPassword ? "***" : key + (count > 1 ? ` ×${count}` : ""), { cmd: "key", combo: chord(key), ...(count > 1 ? { count } : {}), ...(allowPassword ? { allowPassword: true } : {}) });
       },
     };
   }
